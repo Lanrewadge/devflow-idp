@@ -1,6 +1,6 @@
 # DevFlow: a self-service Internal Developer Platform
 
-![CI](https://github.com/Lanrewadge/devflow/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/Lanrewadge/devflow-idp/actions/workflows/ci.yml/badge.svg)
 ![Java](https://img.shields.io/badge/Java%2025-ED8B00?logo=openjdk&logoColor=white)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot%204-6DB33F?logo=springboot&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL%2017-4169E1?logo=postgresql&logoColor=white)
