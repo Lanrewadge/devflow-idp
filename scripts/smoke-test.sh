@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end check of DevFlow with real Keycloak tokens; usage: smoke-test.sh [api-url] [keycloak-url]
+# End-to-end check of DevFlow with real Keycloak tokens and real Terraform runs on LocalStack; usage: smoke-test.sh [api-url] [keycloak-url]
 set -uo pipefail
 BASE=${1:-http://127.0.0.1:8090}
 KC=${2:-http://localhost:8180}
@@ -25,6 +25,20 @@ expect() { # description expected-code
 }
 check() { # description actual expected
   if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got $2, want $3"; FAILED=$((FAILED + 1)); fi
+}
+await_status() { # token workflow-id wanted-status seconds; prints the final status
+  local deadline=$((SECONDS + $4)) status=""
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    call "$1" GET "/api/v1/workflows/$2"
+    status=$(jq -r .status "$BODY")
+    [ "$status" = "$3" ] && break
+    case "$status" in FAILED|CANCELLED) break ;; esac
+    sleep 3
+  done
+  echo "$status"
+}
+aws_local() { # runs the AWS CLI inside the LocalStack container
+  docker compose exec -T localstack awslocal --region eu-west-2 "$@"
 }
 env_body() { # environment cpu
   echo "{\"environment\":\"$1\",\"cloud\":\"aws\",\"region\":\"eu-west-2\",\"resources\":{\"cpu\":\"$2\",\"memory\":\"2Gi\"}}"
@@ -86,9 +100,9 @@ check "production needs approval" "$(jq -r .requiresApproval "$BODY")" true
 
 call "$ALICE" GET "/api/v1/workflows/$WORKFLOW"
 expect "workflow status" 200
-check "workflow is queued for a Terraform worker" "$(jq -r '.status + "/" + .provisioningJob.status' "$BODY")" "PENDING/QUEUED"
+check "workflow was picked up" "$(jq -r '.status | test("PENDING|RUNNING|SUCCEEDED")' "$BODY")" true
 STREAM=$(curl -s -N --max-time 3 -H "Authorization: Bearer $ALICE" "$BASE/api/v1/workflows/$WORKFLOW/events" || true)
-check "workflow status streams over SSE" "$(grep -c '^event:status' <<< "$STREAM")" 1
+check "workflow status streams over SSE" "$([ "$(grep -c '^event:status' <<< "$STREAM")" -ge 1 ] && echo yes)" yes
 
 call "$MALLORY" GET "/api/v1/projects/$PROJECT"
 expect "outsider cannot see the project" 404
@@ -105,6 +119,47 @@ expect "project over quota" 422
 call "$ALICE" GET "/api/v1/teams/$TEAM/audit-logs?limit=20"
 expect "audit trail" 200
 check "audit trail recorded the environment requests" "$(jq '[.items[] | select(.action == "ENVIRONMENT_REQUESTED")] | length' "$BODY")" 3
+
+echo "--- Phase 2: real terraform plan/apply against LocalStack"
+check "staging: worker planned and applied it" "$(await_status "$ALICE" "$WORKFLOW" SUCCEEDED 420)" SUCCEEDED
+call "$ALICE" GET "/api/v1/workflows/$WORKFLOW"
+check "staging: hostname output" "$(jq -r .provisioningJob.outputs.hostname "$BODY")" "payment-service-staging.$TEAM.devflow.internal"
+check "staging: plan skipped RDS on LocalStack" "$(jq -r '.provisioningJob.planSummary | contains("RDS skipped")' "$BODY")" true
+ENV_ID=$(jq -r .environmentId "$BODY")
+call "$ALICE" GET "/api/v1/environments/$ENV_ID"
+check "staging: environment READY" "$(jq -r .status "$BODY")" READY
+check "staging: resources recorded" "$(jq '[.resources[] | select(.status == "ACTIVE")] | length > 3' "$BODY")" true
+SG=$(jq -r '.resources[] | select(.address == "module.environment.aws_security_group.app") | .providerId' "$BODY")
+check "staging: security group exists in AWS (LocalStack)" "$(aws_local ec2 describe-security-groups --group-ids "$SG" --query 'SecurityGroups[0].GroupName' --output text 2>/dev/null | tr -d '\r')" "$TEAM-payment-service-staging-app"
+ZONE=$(aws_local route53 list-hosted-zones-by-name --dns-name devflow.internal --query 'HostedZones[0].Id' --output text | tr -d '\r')
+check "staging: DNS record exists in Route 53" "$(aws_local route53 list-resource-record-sets --hosted-zone-id "$ZONE" --query "ResourceRecordSets[?Name=='payment-service-staging.$TEAM.devflow.internal.'].Type" --output text | tr -d '\r')" CNAME
+
+call "$ALICE" GET "/api/v1/projects/$PROJECT"
+DEV_ENV=$(jq -r '.environments[] | select(.name == "development") | .id' "$BODY")
+call "$DAVE" GET "/api/v1/environments/$DEV_ENV"
+DEV_WF=$(jq -r .latestWorkflowId "$BODY")
+check "development: applied without approval" "$(await_status "$DAVE" "$DEV_WF" SUCCEEDED 420)" SUCCEEDED
+
+call "$ALICE" GET "/api/v1/projects/$PROJECT"
+PROD_ENV=$(jq -r '.environments[] | select(.name == "production") | .id' "$BODY")
+call "$ALICE" GET "/api/v1/environments/$PROD_ENV"
+PROD_WF=$(jq -r .latestWorkflowId "$BODY")
+check "production: plan waits for approval" "$(await_status "$ALICE" "$PROD_WF" AWAITING_APPROVAL 420)" AWAITING_APPROVAL
+call "$ALICE" GET "/api/v1/workflows/$PROD_WF"
+PROD_JOB=$(jq -r .provisioningJob.id "$BODY")
+check "production: reviewers can see the planned changes" "$(jq '.provisioningJob.planChanges | length > 0' "$BODY")" true
+REVIEW='{"decision":"APPROVE","comment":"Reviewed the plan"}'
+call "$ALICE" POST "/api/v1/provisioning-jobs/$PROD_JOB/review" "$REVIEW"
+expect "production: requester cannot approve their own plan" 403
+call "$DAVE" POST "/api/v1/provisioning-jobs/$PROD_JOB/review" "$REVIEW"
+expect "production: a developer cannot approve" 403
+call "$ALICE" PUT "/api/v1/teams/$TEAM/members/dave@devflow.local" '{"role":"MAINTAINER"}'
+expect "alice promotes dave to MAINTAINER" 200
+call "$DAVE" POST "/api/v1/provisioning-jobs/$PROD_JOB/review" "$REVIEW"
+expect "production: a second maintainer approves" 200
+check "production: applied after approval" "$(await_status "$ALICE" "$PROD_WF" SUCCEEDED 420)" SUCCEEDED
+call "$ALICE" GET "/api/v1/teams/$TEAM/audit-logs?limit=50"
+check "audit trail recorded the approval" "$(jq '[.items[] | select(.action == "PLAN_APPROVED")] | length' "$BODY")" 1
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "All smoke checks passed"; else echo "$FAILED smoke check(s) failed"; exit 1; fi

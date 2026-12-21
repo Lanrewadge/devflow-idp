@@ -1,0 +1,7 @@
+.git
+.local
+**/target
+**/.terraform
+**/*.tfstate
+**/*.tfstate.backup
+**/tfplan

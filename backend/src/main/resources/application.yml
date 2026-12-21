@@ -46,3 +46,10 @@ devflow:
     admin-role: devflow-admin
   teams:
     default-project-quota: 10
+  aws:
+    region: ${DEVFLOW_AWS_REGION:eu-west-2}
+    endpoint: ${DEVFLOW_AWS_ENDPOINT:}
+  messaging:
+    enabled: ${DEVFLOW_MESSAGING_ENABLED:true}
+    jobs-queue: devflow-provisioning-jobs.fifo
+    events-queue: devflow-provisioning-events.fifo

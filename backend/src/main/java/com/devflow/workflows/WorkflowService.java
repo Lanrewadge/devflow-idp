@@ -5,18 +5,25 @@ import com.devflow.identity.CurrentUser;
 import com.devflow.teams.TeamRole;
 import com.devflow.teams.TeamService;
 import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import tools.jackson.databind.json.JsonMapper;
 
 @Service
 public class WorkflowService {
 
     public static final Set<String> TERMINAL = Set.of("SUCCEEDED", "FAILED", "CANCELLED");
 
-    public record Job(UUID id, String status, boolean requiresApproval, String workspace, String planSummary, String error) {
+    public record Review(String reviewedBy, OffsetDateTime reviewedAt, String comment, String approvedBy) {
+    }
+
+    public record Job(UUID id, String status, boolean requiresApproval, String workspace, String planSummary,
+                      List<Map<String, Object>> planChanges, Map<String, Object> outputs, Review review, String error) {
     }
 
     public record Workflow(UUID id, String type, String status, String team, UUID projectId, String project,
@@ -26,10 +33,12 @@ public class WorkflowService {
 
     private final JdbcClient jdbc;
     private final TeamService teams;
+    private final JsonMapper json;
 
-    public WorkflowService(JdbcClient jdbc, TeamService teams) {
+    public WorkflowService(JdbcClient jdbc, TeamService teams, JsonMapper json) {
         this.jdbc = jdbc;
         this.teams = teams;
+        this.json = json;
     }
 
     public Workflow get(CurrentUser user, UUID id) {
@@ -44,17 +53,22 @@ public class WorkflowService {
     }
 
     /** Unchecked read used by the status stream after access was verified once. */
+    @SuppressWarnings("unchecked")
     public Optional<Workflow> find(UUID id) {
         return jdbc.sql("""
                         SELECT w.id, w.type, w.status, t.slug, w.project_id, p.name AS project, w.environment_id, e.name AS environment,
                                w.attempts, w.last_error, w.created_at, w.updated_at,
-                               j.id AS job_id, j.status AS job_status, j.requires_approval, ws.name AS workspace, j.plan_summary, j.error
+                               j.id AS job_id, j.status AS job_status, j.requires_approval, ws.name AS workspace, j.plan_summary, j.error,
+                               j.plan_changes::text AS plan_changes, j.outputs::text AS outputs, rv.email AS reviewed_by, j.reviewed_at,
+                               j.review_comment, ap.email AS approved_by
                         FROM workflows w
                         JOIN teams t ON t.id = w.team_id
                         JOIN projects p ON p.id = w.project_id
                         LEFT JOIN environments e ON e.id = w.environment_id
                         LEFT JOIN provisioning_jobs j ON j.workflow_id = w.id
                         LEFT JOIN terraform_workspaces ws ON ws.id = j.workspace_id
+                        LEFT JOIN users rv ON rv.id = j.reviewed_by
+                        LEFT JOIN users ap ON ap.id = j.approved_by
                         WHERE w.id = :id
                         """)
                 .param("id", id)
@@ -62,7 +76,12 @@ public class WorkflowService {
                         rs.getString("slug"), rs.getObject("project_id", UUID.class), rs.getString("project"),
                         rs.getObject("environment_id", UUID.class), rs.getString("environment"),
                         rs.getObject("job_id") == null ? null : new Job(rs.getObject("job_id", UUID.class), rs.getString("job_status"),
-                                rs.getBoolean("requires_approval"), rs.getString("workspace"), rs.getString("plan_summary"), rs.getString("error")),
+                                rs.getBoolean("requires_approval"), rs.getString("workspace"), rs.getString("plan_summary"),
+                                rs.getString("plan_changes") == null ? List.of() : json.readValue(rs.getString("plan_changes"), List.class),
+                                rs.getString("outputs") == null ? Map.of() : json.readValue(rs.getString("outputs"), Map.class),
+                                rs.getString("reviewed_by") == null ? null : new Review(rs.getString("reviewed_by"),
+                                        rs.getObject("reviewed_at", OffsetDateTime.class), rs.getString("review_comment"), rs.getString("approved_by")),
+                                rs.getString("error")),
                         rs.getInt("attempts"), rs.getString("last_error"),
                         rs.getObject("created_at", OffsetDateTime.class), rs.getObject("updated_at", OffsetDateTime.class)))
                 .optional();

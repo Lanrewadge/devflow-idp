@@ -1,0 +1,36 @@
+spring:
+  application:
+    name: terraform-worker
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+server:
+  port: ${PORT:8081}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+devflow:
+  worker:
+    region: ${DEVFLOW_AWS_REGION:eu-west-2}
+    aws-endpoint: ${DEVFLOW_AWS_ENDPOINT:}
+    jobs-queue: devflow-provisioning-jobs.fifo
+    events-queue: devflow-provisioning-events.fifo
+    state-bucket: ${DEVFLOW_STATE_BUCKET:devflow-terraform-state}
+    terraform-root: ${DEVFLOW_TERRAFORM_ROOT:/opt/devflow/terraform}
+    work-dir: ${DEVFLOW_WORK_DIR:/tmp/devflow-jobs}
+    terraform-binary: ${DEVFLOW_TERRAFORM_BINARY:terraform}
+    max-attempts: 3
+    retry-backoff: 10s
+    plan-timeout: 10m
+    apply-timeout: 30m
+    unsupported-services: ${DEVFLOW_UNSUPPORTED_SERVICES:}

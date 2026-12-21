@@ -1,4 +1,4 @@
-# Local DevFlow stack: PostgreSQL, Keycloak (OIDC) and the control plane; all passwords here are local-only
+# Local DevFlow stack: PostgreSQL, Keycloak, LocalStack (fake AWS), control plane and Terraform worker; all passwords here are local-only
 services:
   db:
     image: postgres:17-alpine
@@ -29,6 +29,36 @@ services:
       interval: 3s
       retries: 60
 
+  # Last open-source LocalStack release; RDS and EKS need a paid licence, so the worker skips RDS here
+  localstack:
+    image: localstack/localstack:4.12
+    environment:
+      SERVICES: s3,sqs,ec2,route53,iam,sts,secretsmanager
+    ports:
+      - "127.0.0.1:4566:4566"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4566/_localstack/health"]
+      interval: 3s
+      retries: 40
+
+  # One-shot: state bucket, FIFO queues with DLQs, then the shared platform (VPC, subnets, Route 53 zone)
+  platform-init:
+    image: hashicorp/terraform:1.17.3
+    entrypoint: ["sh", "/infrastructure/scripts/init-platform.sh"]
+    depends_on:
+      localstack:
+        condition: service_healthy
+    environment:
+      TF_ROOT: /infrastructure/terraform
+      LOCAL_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      TF_PLUGIN_CACHE_DIR: /plugin-cache
+    volumes:
+      - ./infrastructure:/infrastructure:ro
+      - tf-plugins:/plugin-cache
+    restart: "no"
+
   backend:
     build: ./backend
     depends_on:
@@ -36,6 +66,8 @@ services:
         condition: service_healthy
       keycloak:
         condition: service_healthy
+      platform-init:
+        condition: service_completed_successfully
     environment:
       DEVFLOW_DB_URL: jdbc:postgresql://db:5432/devflow
       DEVFLOW_DB_USER: devflow
@@ -43,9 +75,30 @@ services:
       # Tokens carry the public issuer; keys are fetched over the internal network
       DEVFLOW_OIDC_ISSUER: http://localhost:8180/realms/devflow
       DEVFLOW_OIDC_JWKS: http://keycloak:8080/realms/devflow/protocol/openid-connect/certs
+      DEVFLOW_AWS_ENDPOINT: http://localstack:4566
     ports:
       - "127.0.0.1:8090:8080"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health/readiness | grep -q UP"]
       interval: 3s
       retries: 40
+
+  terraform-worker:
+    build:
+      context: .
+      dockerfile: workers/terraform-worker/Dockerfile
+    depends_on:
+      platform-init:
+        condition: service_completed_successfully
+    environment:
+      DEVFLOW_AWS_ENDPOINT: http://localstack:4566
+      DEVFLOW_UNSUPPORTED_SERVICES: rds
+    volumes:
+      - tf-plugins:/plugin-cache
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/actuator/health/liveness | grep -q UP"]
+      interval: 3s
+      retries: 40
+
+volumes:
+  tf-plugins:

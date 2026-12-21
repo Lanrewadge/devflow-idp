@@ -5,6 +5,7 @@ import com.devflow.catalog.Catalog;
 import com.devflow.common.ApiException;
 import com.devflow.common.RequestHash;
 import com.devflow.identity.CurrentUser;
+import com.devflow.messaging.Outbox;
 import com.devflow.projects.ProjectService;
 import com.devflow.projects.ProjectService.ProjectRef;
 import com.devflow.teams.TeamRole;
@@ -32,15 +33,17 @@ public class ProvisioningService {
     private final ProjectService projects;
     private final Catalog catalog;
     private final AuditLog audit;
+    private final Outbox outbox;
 
-    public ProvisioningService(JdbcClient jdbc, ProjectService projects, Catalog catalog, AuditLog audit) {
+    public ProvisioningService(JdbcClient jdbc, ProjectService projects, Catalog catalog, AuditLog audit, Outbox outbox) {
         this.jdbc = jdbc;
         this.projects = projects;
         this.catalog = catalog;
         this.audit = audit;
+        this.outbox = outbox;
     }
 
-    /** Records the request and queues a provisioning job; a Terraform worker (Phase 2) picks it up, so this returns at once. */
+    /** Records the request and queues a PLAN message in the same transaction; a Terraform worker picks it up, so this returns at once. */
     @Transactional
     public Result requestEnvironment(CurrentUser user, UUID projectId, String idempotencyKey, EnvironmentRequest request) {
         if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.length() > 255) {
@@ -99,6 +102,7 @@ public class ProvisioningService {
                         """)
                 .param("w", workflowId).param("ws", workspaceId).param("approval", production)
                 .query(UUID.class).single();
+        outbox.enqueue(Outbox.PROVISIONING_JOBS, workspace, Map.of("jobId", jobId.toString(), "action", "PLAN"));
         audit.record(user.id(), project.teamId(), "ENVIRONMENT_REQUESTED", "environment", environmentId,
                 Map.of("project", project.name(), "environment", request.environment(), "cloud", request.cloud(),
                         "region", request.region(), "workflowId", workflowId.toString(), "requiresApproval", production));

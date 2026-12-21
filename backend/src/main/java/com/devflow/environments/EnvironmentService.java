@@ -5,6 +5,7 @@ import com.devflow.identity.CurrentUser;
 import com.devflow.projects.ProjectService;
 import com.devflow.teams.TeamRole;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -15,9 +16,12 @@ public class EnvironmentService {
     public record Workspace(String name, String stateBackend, String stateKey, boolean locked) {
     }
 
+    public record Resource(String address, String type, String providerId, String status) {
+    }
+
     public record Environment(UUID id, UUID projectId, String name, String status, String cloud, String region,
                               int cpuMillicores, int memoryMib, Workspace workspace, UUID latestWorkflowId,
-                              OffsetDateTime createdAt, OffsetDateTime updatedAt) {
+                              List<Resource> resources, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
     }
 
     private final JdbcClient jdbc;
@@ -36,6 +40,14 @@ public class EnvironmentService {
         } catch (ApiException e) {
             throw e.status().value() == 404 ? ApiException.notFound("Environment") : e;
         }
+        List<Resource> resources = jdbc.sql("""
+                        SELECT terraform_address, resource_type, provider_id, status FROM infrastructure_resources
+                        WHERE environment_id = :id ORDER BY terraform_address
+                        """)
+                .param("id", id)
+                .query((rs, n) -> new Resource(rs.getString("terraform_address"), rs.getString("resource_type"),
+                        rs.getString("provider_id"), rs.getString("status")))
+                .list();
         return jdbc.sql("""
                         SELECT e.*, ws.name AS ws_name, ws.state_backend, ws.state_key, ws.lock_owner IS NOT NULL AS ws_locked,
                                (SELECT w.id FROM workflows w WHERE w.environment_id = e.id ORDER BY w.created_at DESC LIMIT 1) AS latest_workflow
@@ -47,7 +59,7 @@ public class EnvironmentService {
                         rs.getString("name"), rs.getString("status"), rs.getString("cloud"), rs.getString("region"),
                         rs.getInt("cpu_millicores"), rs.getInt("memory_mib"),
                         new Workspace(rs.getString("ws_name"), rs.getString("state_backend"), rs.getString("state_key"), rs.getBoolean("ws_locked")),
-                        rs.getObject("latest_workflow", UUID.class),
+                        rs.getObject("latest_workflow", UUID.class), resources,
                         rs.getObject("created_at", OffsetDateTime.class), rs.getObject("updated_at", OffsetDateTime.class)))
                 .single();
     }
