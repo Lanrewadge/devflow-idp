@@ -1,0 +1,22 @@
+{{- $services := list .Values.app }}
+{{- if eq .Values.strategy "blueGreen" }}
+{{- $services = append $services (printf "%s-preview" .Values.app) }}
+{{- end }}
+{{- range $services }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ . }}
+  labels:
+    {{- include "workload.labels" $ | nindent 4 }}
+spec:
+  selector:
+    {{- include "workload.selector" $ | nindent 4 }}
+  ports:
+    {{- range $.Values.ports }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .targetPort }}
+    {{- end }}
+{{- end }}

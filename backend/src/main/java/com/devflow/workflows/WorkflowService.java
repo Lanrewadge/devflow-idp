@@ -26,8 +26,12 @@ public class WorkflowService {
                       List<Map<String, Object>> planChanges, Map<String, Object> outputs, Review review, String error) {
     }
 
+    public record Deployment(UUID id, String status, String image, String strategy, String gitCommit, String revertCommit,
+                             String message, String failureReason) {
+    }
+
     public record Workflow(UUID id, String type, String status, String team, UUID projectId, String project,
-                           UUID environmentId, String environment, Job provisioningJob, int attempts, String lastError,
+                           UUID environmentId, String environment, Job provisioningJob, Deployment deployment, int attempts, String lastError,
                            OffsetDateTime createdAt, OffsetDateTime updatedAt) {
     }
 
@@ -60,7 +64,9 @@ public class WorkflowService {
                                w.attempts, w.last_error, w.created_at, w.updated_at,
                                j.id AS job_id, j.status AS job_status, j.requires_approval, ws.name AS workspace, j.plan_summary, j.error,
                                j.plan_changes::text AS plan_changes, j.outputs::text AS outputs, rv.email AS reviewed_by, j.reviewed_at,
-                               j.review_comment, ap.email AS approved_by
+                               j.review_comment, ap.email AS approved_by,
+                               d.id AS deployment_id, d.status AS deployment_status, d.image, d.strategy, d.git_commit, d.revert_commit,
+                               d.message AS deployment_message, d.failure_reason
                         FROM workflows w
                         JOIN teams t ON t.id = w.team_id
                         JOIN projects p ON p.id = w.project_id
@@ -69,6 +75,7 @@ public class WorkflowService {
                         LEFT JOIN terraform_workspaces ws ON ws.id = j.workspace_id
                         LEFT JOIN users rv ON rv.id = j.reviewed_by
                         LEFT JOIN users ap ON ap.id = j.approved_by
+                        LEFT JOIN deployment_history d ON d.workflow_id = w.id
                         WHERE w.id = :id
                         """)
                 .param("id", id)
@@ -82,6 +89,9 @@ public class WorkflowService {
                                 rs.getString("reviewed_by") == null ? null : new Review(rs.getString("reviewed_by"),
                                         rs.getObject("reviewed_at", OffsetDateTime.class), rs.getString("review_comment"), rs.getString("approved_by")),
                                 rs.getString("error")),
+                        rs.getObject("deployment_id") == null ? null : new Deployment(rs.getObject("deployment_id", UUID.class),
+                                rs.getString("deployment_status"), rs.getString("image"), rs.getString("strategy"), rs.getString("git_commit"),
+                                rs.getString("revert_commit"), rs.getString("deployment_message"), rs.getString("failure_reason")),
                         rs.getInt("attempts"), rs.getString("last_error"),
                         rs.getObject("created_at", OffsetDateTime.class), rs.getObject("updated_at", OffsetDateTime.class)))
                 .optional();

@@ -17,14 +17,20 @@ public class Queues {
     private final Map<String, String> urls = new ConcurrentHashMap<>();
     public final String jobs;
     public final String events;
+    public final String deploymentJobs;
+    public final String deploymentEvents;
 
     public Queues(SqsClient sqs,
                   @Value("${devflow.messaging.jobs-queue}") String jobs,
                   @Value("${devflow.messaging.events-queue}") String events,
+                  @Value("${devflow.messaging.deployment-jobs-queue}") String deploymentJobs,
+                  @Value("${devflow.messaging.deployment-events-queue}") String deploymentEvents,
                   @Value("${devflow.messaging.create-queues:false}") boolean createQueues) {
         this.sqs = sqs;
         this.jobs = jobs;
         this.events = events;
+        this.deploymentJobs = deploymentJobs;
+        this.deploymentEvents = deploymentEvents;
         this.createQueues = createQueues;
     }
 

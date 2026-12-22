@@ -26,8 +26,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
@@ -341,5 +344,25 @@ class DevflowApiIntegrationTest {
                 .andExpect(status().isNotModified());
         mvc.perform(get("/actuator/health/liveness")).andExpect(status().isOk());
         mvc.perform(get("/actuator/health/readiness")).andExpect(status().isOk());
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void apiLogsNeverContainUserDetails(CapturedOutput output) throws Exception {
+        String owner = unique("logowner");
+        String member = unique("logmember");
+        String outsider = unique("logoutsider");
+        signIn(owner);
+        String memberEmail = signIn(member);
+        String team = createTeam(owner);
+        call(put("/api/v1/teams/" + team + "/members/" + memberEmail), as(owner), "{\"role\":\"DEVELOPER\"}");
+        call(put("/api/v1/teams/" + team + "/members/missing-" + memberEmail), as(owner), "{\"role\":\"DEVELOPER\"}");
+        call(post("/api/v1/teams"), as(owner), "{\"slug\":\"" + team + "\",\"name\":\"Payments\"}");
+        call(get("/api/v1/teams/" + team), as(outsider), null);
+        String project = registerProject(owner, team, unique("svc"));
+        requestEnv(owner, project, key(), envBody("staging", "eu-west-2", "1"));
+        call(post("/api/v1/teams/" + team + "/projects"), as(member), "{\"unknown\":true}");
+        call(get("/api/v1/teams/" + team + "/audit-logs"), as(owner), null);
+        assertThat(output.getAll()).doesNotContain(owner, member, outsider, memberEmail);
     }
 }

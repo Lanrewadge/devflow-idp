@@ -9,6 +9,7 @@ import com.devflow.messaging.Outbox;
 import com.devflow.projects.ProjectService;
 import com.devflow.projects.ProjectService.ProjectRef;
 import com.devflow.teams.TeamRole;
+import com.devflow.workflows.IdempotentRequests;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -34,13 +35,16 @@ public class ProvisioningService {
     private final Catalog catalog;
     private final AuditLog audit;
     private final Outbox outbox;
+    private final IdempotentRequests idempotency;
 
-    public ProvisioningService(JdbcClient jdbc, ProjectService projects, Catalog catalog, AuditLog audit, Outbox outbox) {
+    public ProvisioningService(JdbcClient jdbc, ProjectService projects, Catalog catalog, AuditLog audit, Outbox outbox,
+                               IdempotentRequests idempotency) {
         this.jdbc = jdbc;
         this.projects = projects;
         this.catalog = catalog;
         this.audit = audit;
         this.outbox = outbox;
+        this.idempotency = idempotency;
     }
 
     /** Records the request and queues a PLAN message in the same transaction; a Terraform worker picks it up, so this returns at once. */
@@ -56,12 +60,9 @@ public class ProvisioningService {
 
         String hash = RequestHash.of("environment", projectId, request.environment(), request.cloud(), request.region(),
                 resources.cpuMillicores(), resources.memoryMib());
-        // Serialises retries of the same key, so parallel duplicates replay instead of racing
-        jdbc.sql("SELECT true FROM pg_advisory_xact_lock(hashtextextended(:key, 0))")
-                .param("key", user.id() + ":" + idempotencyKey).query(Boolean.class).single();
-        Optional<Result> replay = replay(user, idempotencyKey, hash);
+        Optional<UUID> replay = idempotency.begin(user, idempotencyKey, hash);
         if (replay.isPresent()) {
-            return replay.get();
+            return new Result(load(replay.get()), false);
         }
 
         boolean production = request.environment().equals("production");
@@ -107,22 +108,6 @@ public class ProvisioningService {
                 Map.of("project", project.name(), "environment", request.environment(), "cloud", request.cloud(),
                         "region", request.region(), "workflowId", workflowId.toString(), "requiresApproval", production));
         return new Result(new Accepted(workflowId, "PENDING", projectId, environmentId, jobId, workspace, production), true);
-    }
-
-    private Optional<Result> replay(CurrentUser user, String key, String hash) {
-        record Seen(UUID workflowId, String requestHash) {
-        }
-        Optional<Seen> seen = jdbc.sql("SELECT id, request_hash FROM workflows WHERE requested_by = :u AND idempotency_key = :k")
-                .param("u", user.id()).param("k", key)
-                .query((rs, n) -> new Seen(rs.getObject("id", UUID.class), rs.getString("request_hash")))
-                .optional();
-        if (seen.isEmpty()) {
-            return Optional.empty();
-        }
-        if (!seen.get().requestHash().equals(hash)) {
-            throw ApiException.conflict("Idempotency key reused", "This Idempotency-Key was already used for a different request");
-        }
-        return Optional.of(new Result(load(seen.get().workflowId()), false));
     }
 
     private Accepted load(UUID workflowId) {

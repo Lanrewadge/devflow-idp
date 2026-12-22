@@ -21,7 +21,7 @@ public class EnvironmentService {
 
     public record Environment(UUID id, UUID projectId, String name, String status, String cloud, String region,
                               int cpuMillicores, int memoryMib, Workspace workspace, UUID latestWorkflowId,
-                              List<Resource> resources, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
+                              List<Resource> resources, String deployedImage, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
     }
 
     private final JdbcClient jdbc;
@@ -50,7 +50,9 @@ public class EnvironmentService {
                 .list();
         return jdbc.sql("""
                         SELECT e.*, ws.name AS ws_name, ws.state_backend, ws.state_key, ws.lock_owner IS NOT NULL AS ws_locked,
-                               (SELECT w.id FROM workflows w WHERE w.environment_id = e.id ORDER BY w.created_at DESC LIMIT 1) AS latest_workflow
+                               (SELECT w.id FROM workflows w WHERE w.environment_id = e.id ORDER BY w.created_at DESC LIMIT 1) AS latest_workflow,
+                               (SELECT d.image FROM deployment_history d WHERE d.environment_id = e.id AND d.status = 'SUCCEEDED'
+                                ORDER BY d.finished_at DESC LIMIT 1) AS deployed_image
                         FROM environments e JOIN terraform_workspaces ws ON ws.environment_id = e.id
                         WHERE e.id = :id
                         """)
@@ -59,7 +61,7 @@ public class EnvironmentService {
                         rs.getString("name"), rs.getString("status"), rs.getString("cloud"), rs.getString("region"),
                         rs.getInt("cpu_millicores"), rs.getInt("memory_mib"),
                         new Workspace(rs.getString("ws_name"), rs.getString("state_backend"), rs.getString("state_key"), rs.getBoolean("ws_locked")),
-                        rs.getObject("latest_workflow", UUID.class), resources,
+                        rs.getObject("latest_workflow", UUID.class), resources, rs.getString("deployed_image"),
                         rs.getObject("created_at", OffsetDateTime.class), rs.getObject("updated_at", OffsetDateTime.class)))
                 .single();
     }

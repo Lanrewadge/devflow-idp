@@ -1,0 +1,5 @@
+apiVersion: v2
+name: workload
+description: A DevFlow workload rendered from score.yaml and released with Argo Rollouts
+type: application
+version: 1.0.0

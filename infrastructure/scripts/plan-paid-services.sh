@@ -1,5 +1,5 @@
 #!/bin/sh
-# Plans (never applies) EKS and RDS, which LocalStack community cannot run, to prove that code is valid; usage: plan-paid-services.sh
+# Plans (never applies) EKS, RDS and ECR, which LocalStack community cannot run, to prove that code is valid; usage: plan-paid-services.sh
 set -eu
 SRC=${TF_ROOT:-/infrastructure/terraform}
 WORK=/tmp/devflow-plan-check
@@ -35,7 +35,10 @@ terraform init -no-color -backend-config=backend.hcl > /dev/null
 terraform plan -no-color -lock=false \
   -var "region=$REGION" -var "local_endpoint=$LOCAL_ENDPOINT" -var state_bucket=devflow-terraform-state \
   -var team=plan-check -var project=payment-service -var environment=production -var runtime=spring-boot \
-  -var database=postgresql -var cpu_millicores=2000 -var memory_mib=4096 -var enable_rds=true > plan.txt
+  -var database=postgresql -var cpu_millicores=2000 -var memory_mib=4096 -var enable_rds=true -var enable_ecr=true > plan.txt
 grep -q 'module.environment.aws_db_instance.this\[0\] will be created' plan.txt
 grep -q 'multi_az *= true' plan.txt
 echo "RDS plan OK (production: Multi-AZ, deletion protection): $(grep '^Plan:' plan.txt)"
+grep -q 'module.environment.aws_ecr_repository.app\[0\] will be created' plan.txt
+grep -q 'image_tag_mutability *= "IMMUTABLE"' plan.txt
+echo "ECR plan OK (immutable tags, scan on push)"

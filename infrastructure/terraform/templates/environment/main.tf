@@ -56,6 +56,11 @@ variable "enable_rds" {
   default = true
 }
 
+variable "enable_ecr" {
+  type    = bool
+  default = true
+}
+
 provider "aws" {
   region                      = var.region
   s3_use_path_style           = var.local_endpoint != ""
@@ -110,6 +115,7 @@ module "environment" {
   cpu_millicores     = var.cpu_millicores
   memory_mib         = var.memory_mib
   enable_rds         = var.enable_rds
+  enable_ecr         = var.enable_ecr
   vpc_id             = data.terraform_remote_state.platform.outputs.vpc_id
   vpc_cidr           = data.terraform_remote_state.platform.outputs.vpc_cidr
   private_subnet_ids = data.terraform_remote_state.platform.outputs.private_subnet_ids
@@ -127,4 +133,8 @@ output "app_security_group_id" {
 
 output "database_endpoint" {
   value = module.environment.database_endpoint
+}
+
+output "image_repository_url" {
+  value = module.environment.image_repository_url
 }

@@ -1,0 +1,29 @@
+# Team workloads may only come from the GitOps repository and may only create Services and Rollouts outside system namespaces
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: devflow-workloads
+  namespace: argocd
+spec:
+  description: Workloads released by DevFlow
+  sourceRepos:
+    - http://gitea:3000/devflow/gitops.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: "!argocd"
+    - server: https://kubernetes.default.svc
+      namespace: "!argo-rollouts"
+    - server: https://kubernetes.default.svc
+      namespace: "!devflow-system"
+    - server: https://kubernetes.default.svc
+      namespace: "!kube-*"
+    - server: https://kubernetes.default.svc
+      namespace: "*"
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: ""
+      kind: Service
+    - group: argoproj.io
+      kind: Rollout

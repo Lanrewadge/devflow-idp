@@ -53,3 +53,5 @@ devflow:
     enabled: ${DEVFLOW_MESSAGING_ENABLED:true}
     jobs-queue: devflow-provisioning-jobs.fifo
     events-queue: devflow-provisioning-events.fifo
+    deployment-jobs-queue: devflow-deployment-jobs.fifo
+    deployment-events-queue: devflow-deployment-events.fifo

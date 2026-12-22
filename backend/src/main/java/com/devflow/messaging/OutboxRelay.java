@@ -1,5 +1,7 @@
 package com.devflow.messaging;
 
+import com.devflow.common.SafeLog;
+import com.devflow.deployments.DeploymentMessages;
 import com.devflow.provisioning.JobMessages;
 import java.util.List;
 import java.util.Map;
@@ -28,13 +30,16 @@ public class OutboxRelay {
     private final SqsClient sqs;
     private final Queues queues;
     private final JobMessages jobMessages;
+    private final DeploymentMessages deploymentMessages;
     private final JsonMapper json;
 
-    public OutboxRelay(JdbcClient jdbc, SqsClient sqs, Queues queues, JobMessages jobMessages, JsonMapper json) {
+    public OutboxRelay(JdbcClient jdbc, SqsClient sqs, Queues queues, JobMessages jobMessages, DeploymentMessages deploymentMessages,
+                       JsonMapper json) {
         this.jdbc = jdbc;
         this.sqs = sqs;
         this.queues = queues;
         this.jobMessages = jobMessages;
+        this.deploymentMessages = deploymentMessages;
         this.json = json;
     }
 
@@ -51,12 +56,14 @@ public class OutboxRelay {
         for (Row row : rows) {
             try {
                 Map<String, Object> payload = json.readValue(row.payload(), Map.class);
-                Map<String, Object> message = jobMessages.build(row.id(), payload);
-                sqs.sendMessage(r -> r.queueUrl(queues.url(queues.jobs)).messageGroupId(row.groupId())
+                boolean deployment = row.queue().equals(Outbox.DEPLOYMENT_JOBS);
+                Map<String, Object> message = deployment ? deploymentMessages.build(row.id(), payload) : jobMessages.build(row.id(), payload);
+                String queue = queues.url(deployment ? queues.deploymentJobs : queues.jobs);
+                sqs.sendMessage(r -> r.queueUrl(queue).messageGroupId(row.groupId())
                         .messageDeduplicationId(row.id().toString()).messageBody(json.writeValueAsString(message)));
                 jdbc.sql("UPDATE outbox_events SET published_at = now(), attempts = attempts + 1 WHERE id = :id").param("id", row.id()).update();
             } catch (RuntimeException e) {
-                log.warn("Outbox message {} not published yet: {}", row.id(), e.getMessage());
+                log.warn("Outbox message {} not published yet: {}", row.id(), SafeLog.describe(e));
                 jdbc.sql("UPDATE outbox_events SET attempts = attempts + 1, last_error = :e WHERE id = :id")
                         .param("e", String.valueOf(e.getMessage())).param("id", row.id()).update();
             }

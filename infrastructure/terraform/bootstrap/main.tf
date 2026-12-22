@@ -1,4 +1,4 @@
-# One-time platform bootstrap: Terraform state bucket and the provisioning queues (local state on purpose)
+# One-time platform bootstrap: Terraform state bucket and the job and event queues (local state on purpose)
 terraform {
   required_version = ">= 1.10"
   required_providers {
@@ -98,6 +98,40 @@ resource "aws_sqs_queue" "events" {
   visibility_timeout_seconds = 60
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.events_dlq.arn
+    maxReceiveCount     = 5
+  })
+}
+
+# Deployments are grouped per environment, so two releases of one environment never overlap
+resource "aws_sqs_queue" "deployment_jobs_dlq" {
+  name                      = "devflow-deployment-jobs-dlq.fifo"
+  fifo_queue                = true
+  message_retention_seconds = 1209600
+}
+
+resource "aws_sqs_queue" "deployment_jobs" {
+  name                       = "devflow-deployment-jobs.fifo"
+  fifo_queue                 = true
+  visibility_timeout_seconds = 300
+  message_retention_seconds  = 345600
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.deployment_jobs_dlq.arn
+    maxReceiveCount     = 5
+  })
+}
+
+resource "aws_sqs_queue" "deployment_events_dlq" {
+  name                      = "devflow-deployment-events-dlq.fifo"
+  fifo_queue                = true
+  message_retention_seconds = 1209600
+}
+
+resource "aws_sqs_queue" "deployment_events" {
+  name                       = "devflow-deployment-events.fifo"
+  fifo_queue                 = true
+  visibility_timeout_seconds = 60
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.deployment_events_dlq.arn
     maxReceiveCount     = 5
   })
 }

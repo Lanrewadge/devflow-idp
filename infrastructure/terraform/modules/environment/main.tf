@@ -53,6 +53,12 @@ variable "enable_rds" {
   default     = true
 }
 
+variable "enable_ecr" {
+  description = "Create the environment's image repository; off on LocalStack community, which has no ECR"
+  type        = bool
+  default     = true
+}
+
 locals {
   name       = "${var.team}-${var.project}-${var.environment}"
   production = var.environment == "production"
@@ -143,6 +149,36 @@ resource "aws_db_instance" "this" {
   tags                        = local.tags
 }
 
+# One repository per environment, so production images can only be pushed through a promotion step
+resource "aws_ecr_repository" "app" {
+  count                = var.enable_ecr ? 1 : 0
+  name                 = "devflow/${var.team}/${var.project}/${var.environment}"
+  image_tag_mutability = "IMMUTABLE"
+  force_delete         = !local.production
+  tags                 = local.tags
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+}
+
+resource "aws_ecr_lifecycle_policy" "app" {
+  count      = var.enable_ecr ? 1 : 0
+  repository = aws_ecr_repository.app[0].name
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep the last 30 images"
+      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 30 }
+      action       = { type = "expire" }
+    }]
+  })
+}
+
 output "hostname" {
   value = aws_route53_record.app.fqdn
 }
@@ -157,4 +193,8 @@ output "database_endpoint" {
 
 output "database_secret_arn" {
   value = local.create_db ? aws_db_instance.this[0].master_user_secret[0].secret_arn : null
+}
+
+output "image_repository_url" {
+  value = var.enable_ecr ? aws_ecr_repository.app[0].repository_url : ""
 }

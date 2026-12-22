@@ -1,0 +1,42 @@
+# The deployment worker changes the cluster only through Git, so its Kubernetes identity can only read Rollouts
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: devflow-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: devflow-deployer
+  namespace: devflow-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: devflow-deployer-token
+  namespace: devflow-system
+  annotations:
+    kubernetes.io/service-account.name: devflow-deployer
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: devflow-deployer-read
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["rollouts"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: devflow-deployer-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: devflow-deployer-read
+subjects:
+  - kind: ServiceAccount
+    name: devflow-deployer
+    namespace: devflow-system

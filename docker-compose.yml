@@ -1,4 +1,4 @@
-# Local DevFlow stack: PostgreSQL, Keycloak, LocalStack (fake AWS), control plane and Terraform worker; all passwords here are local-only
+# Local DevFlow stack: PostgreSQL, Keycloak, LocalStack (fake AWS), Gitea, control plane and workers; run scripts/cluster-up.sh first; all passwords here are local-only
 services:
   db:
     image: postgres:17-alpine
@@ -29,7 +29,7 @@ services:
       interval: 3s
       retries: 60
 
-  # Last open-source LocalStack release; RDS and EKS need a paid licence, so the worker skips RDS here
+  # Last open-source LocalStack release; RDS, EKS and ECR need a paid licence, so the worker skips RDS and ECR here
   localstack:
     image: localstack/localstack:4.12
     environment:
@@ -92,7 +92,7 @@ services:
         condition: service_completed_successfully
     environment:
       DEVFLOW_AWS_ENDPOINT: http://localstack:4566
-      DEVFLOW_UNSUPPORTED_SERVICES: rds
+      DEVFLOW_UNSUPPORTED_SERVICES: rds,ecr
     volumes:
       - tf-plugins:/plugin-cache
     healthcheck:
@@ -100,5 +100,81 @@ services:
       interval: 3s
       retries: 40
 
+  # GitOps source of truth; also on the kind network so Argo CD inside the cluster can reach it as http://gitea:3000
+  gitea:
+    image: gitea/gitea:28.5.0-rootless
+    environment:
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__server__ROOT_URL: http://gitea:3000/
+      GITEA__server__HTTP_PORT: "3000"
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__repository__DEFAULT_BRANCH: main
+      GITEA__log__LEVEL: Warn
+    volumes:
+      - gitea-data:/var/lib/gitea
+      - gitea-config:/etc/gitea
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - default
+      - kind
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/healthz"]
+      interval: 3s
+      retries: 40
+
+  # One-shot: GitOps user and repository, seeded with the workload chart
+  gitops-init:
+    image: gitea/gitea:28.5.0-rootless
+    entrypoint: ["bash", "/infrastructure/scripts/init-gitops.sh"]
+    depends_on:
+      gitea:
+        condition: service_healthy
+    environment:
+      GITEA_URL: http://gitea:3000
+      GITOPS_USER: devflow
+      GITOPS_PASSWORD: gitops-local-only
+    volumes:
+      - gitea-data:/var/lib/gitea
+      - gitea-config:/etc/gitea
+      - ./infrastructure:/infrastructure:ro
+    restart: "no"
+
+  deployment-worker:
+    build:
+      context: .
+      dockerfile: workers/deployment-worker/Dockerfile
+    depends_on:
+      platform-init:
+        condition: service_completed_successfully
+      gitops-init:
+        condition: service_completed_successfully
+    environment:
+      DEVFLOW_AWS_ENDPOINT: http://localstack:4566
+      DEVFLOW_GITOPS_URL: http://gitea:3000/devflow/gitops.git
+      DEVFLOW_GITOPS_USERNAME: devflow
+      DEVFLOW_GITOPS_PASSWORD: gitops-local-only
+      DEVFLOW_KUBERNETES_API: https://devflow-control-plane:6443
+      DEVFLOW_KUBERNETES_CREDENTIALS: /var/run/devflow/kubernetes
+    # Read-only token exported by scripts/cluster-up.sh; the worker changes the cluster only through Git
+    volumes:
+      - ./.kind/deployer:/var/run/devflow/kubernetes:ro
+    networks:
+      - default
+      - kind
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8082/actuator/health/liveness | grep -q UP"]
+      interval: 3s
+      retries: 40
+
+networks:
+  # Created by kind (scripts/cluster-up.sh)
+  kind:
+    external: true
+
 volumes:
   tf-plugins:
+  gitea-data:
+  gitea-config:

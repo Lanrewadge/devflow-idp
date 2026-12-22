@@ -29,9 +29,13 @@ jobs:
         run: ./mvnw -B -ntp verify
 
   worker:
-    name: Terraform worker tests
+    name: Worker tests (${{ matrix.worker }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [terraform-worker, deployment-worker]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -40,8 +44,28 @@ jobs:
           java-version: "25"
           cache: maven
       - name: mvn verify
-        working-directory: workers/terraform-worker
+        working-directory: workers/${{ matrix.worker }}
         run: ./mvnw -B -ntp verify
+
+  chart:
+    name: Workload Helm chart (lint and render every strategy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3
+      - name: Lint and render
+        run: |
+          chart=infrastructure/gitops/charts/workload
+          base=(--set app=payment-service --set team=payments --set environment=staging --set image=registry.example.com/app:1.0.0
+                --set 'ports[0].name=web' --set 'ports[0].port=80' --set 'ports[0].targetPort=8080')
+          helm lint "$chart" "${base[@]}"
+          helm template "$chart" "${base[@]}" --set strategy=rolling | grep -q 'maxUnavailable: 0'
+          helm template "$chart" "${base[@]}" --set strategy=canary | grep -q 'setWeight: 50'
+          helm template "$chart" "${base[@]}" --set strategy=blueGreen | grep -q 'previewService: payment-service-preview'
+          if helm template "$chart" "${base[@]}" --set strategy=recreate > /dev/null 2>&1; then echo "unknown strategy was accepted"; exit 1; fi
 
   terraform:
     name: Terraform fmt and validate
@@ -61,20 +85,31 @@ jobs:
           done
 
   stack:
-    name: Full stack (Keycloak + LocalStack + control plane + worker running real Terraform)
+    name: Full stack (Keycloak, LocalStack, Gitea, kind with Argo CD and Argo Rollouts, control plane, both workers)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      - name: Install kind
+        run: |
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          chmod +x kind && sudo mv kind /usr/local/bin/kind
+      - name: Create the kind cluster with Argo CD and Argo Rollouts
+        run: bash scripts/cluster-up.sh
       - name: Start the stack
         run: docker compose up -d --build --wait
-      - name: Smoke test with real OIDC tokens and Terraform applies
+      - name: Smoke test with real OIDC tokens, Terraform applies and GitOps releases
         run: bash scripts/smoke-test.sh
-      - name: Plan the paid-only services (EKS, RDS)
+      - name: Plan the paid-only services (EKS, RDS, ECR)
         run: docker compose run --rm --entrypoint sh platform-init /infrastructure/scripts/plan-paid-services.sh
       - name: Logs
         if: always()
-        run: docker compose logs backend terraform-worker platform-init
+        run: |
+          docker compose logs backend terraform-worker deployment-worker platform-init gitops-init
+          kubectl --context kind-devflow get applications -n argocd -o wide || true
+          kubectl --context kind-devflow get rollouts,pods -A -l app.kubernetes.io/managed-by=devflow || true
       - name: Clean up
         if: always()
-        run: docker compose down -v
+        run: |
+          docker compose down -v
+          bash scripts/cluster-down.sh

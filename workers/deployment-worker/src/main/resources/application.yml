@@ -1,0 +1,39 @@
+spring:
+  application:
+    name: deployment-worker
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+server:
+  port: ${PORT:8082}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+devflow:
+  deployer:
+    region: ${DEVFLOW_AWS_REGION:eu-west-2}
+    aws-endpoint: ${DEVFLOW_AWS_ENDPOINT:}
+    jobs-queue: devflow-deployment-jobs.fifo
+    events-queue: devflow-deployment-events.fifo
+    gitops-url: ${DEVFLOW_GITOPS_URL:http://gitea:3000/devflow/gitops.git}
+    gitops-branch: main
+    gitops-username: ${DEVFLOW_GITOPS_USERNAME:devflow}
+    gitops-password: ${DEVFLOW_GITOPS_PASSWORD:}
+    work-dir: ${DEVFLOW_WORK_DIR:/tmp/devflow-gitops}
+    kubernetes-api: ${DEVFLOW_KUBERNETES_API:https://kubernetes.default.svc}
+    kubernetes-credentials: ${DEVFLOW_KUBERNETES_CREDENTIALS:/var/run/secrets/kubernetes.io/serviceaccount}
+    rollout-timeout: 6m
+    recovery-timeout: 3m
+    poll-interval: 3s
+    max-attempts: 3
+    retry-backoff: 10s

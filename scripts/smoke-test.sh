@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end check of DevFlow with real Keycloak tokens and real Terraform runs on LocalStack; usage: smoke-test.sh [api-url] [keycloak-url]
+# End-to-end check of DevFlow with real Keycloak tokens, Terraform on LocalStack and GitOps releases on kind; usage: smoke-test.sh [api-url] [keycloak-url]
 set -uo pipefail
 BASE=${1:-http://127.0.0.1:8090}
 KC=${2:-http://localhost:8180}
@@ -39,6 +39,13 @@ await_status() { # token workflow-id wanted-status seconds; prints the final sta
 }
 aws_local() { # runs the AWS CLI inside the LocalStack container
   docker compose exec -T localstack awslocal --region eu-west-2 "$@"
+}
+kube() { # kubectl against the local kind cluster
+  "${KUBECTL:-kubectl}" --context kind-devflow "$@"
+}
+release() { # environment-id image strategy; sets RELEASE to the workflow id
+  call "$ALICE" POST "/api/v1/environments/$1/deployments" "{\"image\":\"$2\",\"strategy\":\"$3\"}" "release-$1-$2-$3"
+  RELEASE=$(jq -r .workflowId "$BODY")
 }
 env_body() { # environment cpu
   echo "{\"environment\":\"$1\",\"cloud\":\"aws\",\"region\":\"eu-west-2\",\"resources\":{\"cpu\":\"$2\",\"memory\":\"2Gi\"}}"
@@ -160,6 +167,53 @@ expect "production: a second maintainer approves" 200
 check "production: applied after approval" "$(await_status "$ALICE" "$PROD_WF" SUCCEEDED 420)" SUCCEEDED
 call "$ALICE" GET "/api/v1/teams/$TEAM/audit-logs?limit=50"
 check "audit trail recorded the approval" "$(jq '[.items[] | select(.action == "PLAN_APPROVED")] | length' "$BODY")" 1
+
+echo "--- Phase 3: Score workload released through Git, Argo CD and Argo Rollouts on kind"
+ALICE=$(token alice alice-local-only)
+IMAGE=localhost:5001/payment-service
+for v in v1 v2; do
+  docker build -q --build-arg "VERSION=$v" -t "$IMAGE:$v" examples/payment-service >/dev/null && docker push -q "$IMAGE:$v" >/dev/null
+done
+docker build -q --build-arg VERSION=v3 --build-arg HEALTHY=false -t "$IMAGE:v3" examples/payment-service >/dev/null && docker push -q "$IMAGE:v3" >/dev/null
+check "example images pushed to the local registry" "$(curl -s http://127.0.0.1:5001/v2/payment-service/tags/list | jq -c '.tags | sort')" '["v1","v2","v3"]'
+
+CODE=$(curl -s -o "$BODY" -w '%{http_code}' --max-time 15 -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/yaml' \
+  --data-binary @examples/payment-service/score.yaml "$BASE/api/v1/projects/$PROJECT/workload")
+expect "register score.yaml" 201
+
+release "$ENV_ID" "$IMAGE:v1" ROLLING
+expect "staging: release v1 (rolling) is accepted" 202
+check "staging: v1 is live" "$(await_status "$ALICE" "$RELEASE" SUCCEEDED 300)" SUCCEEDED
+call "$ALICE" GET "/api/v1/workflows/$RELEASE"
+COMMIT=$(jq -r .deployment.gitCommit "$BODY")
+check "staging: the release is a commit in the GitOps repository" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -u devflow:gitops-local-only "http://127.0.0.1:3000/api/v1/repos/devflow/gitops/git/commits/$COMMIT")" 200
+check "staging: Rollout runs v1 on 2 ready pods" \
+  "$(kube -n "$TEAM-staging" get rollout payment-service -o jsonpath='{.spec.template.spec.containers[0].image} {.status.readyReplicas}')" "$IMAGE:v1 2"
+check "staging: hostname injected from the Terraform outputs" \
+  "$(kube -n "$TEAM-staging" get rollout payment-service -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="PUBLIC_HOSTNAME")].value}')" \
+  "payment-service-staging.$TEAM.devflow.internal"
+
+release "$ENV_ID" "$IMAGE:v2" CANARY
+expect "staging: release v2 (canary) is accepted" 202
+check "staging: v2 is live after the canary steps" "$(await_status "$ALICE" "$RELEASE" SUCCEEDED 300)" SUCCEEDED
+check "staging: Rollout finished all 4 canary steps on v2" \
+  "$(kube -n "$TEAM-staging" get rollout payment-service -o jsonpath='{.spec.template.spec.containers[0].image} {.status.currentStepIndex}')" "$IMAGE:v2 4"
+
+release "$ENV_ID" "$IMAGE:v3" BLUE_GREEN
+expect "staging: release v3 (blue-green, failing readiness) is accepted" 202
+check "staging: v3 fails" "$(await_status "$ALICE" "$RELEASE" FAILED 420)" FAILED
+call "$ALICE" GET "/api/v1/workflows/$RELEASE"
+check "staging: v3 was rolled back automatically" "$(jq -r .deployment.status "$BODY")" ROLLED_BACK
+check "staging: the rollback is a revert commit" "$(jq -r '.deployment.revertCommit | length == 40' "$BODY")" true
+check "staging: Rollout is back on v2 with 2 ready pods" \
+  "$(kube -n "$TEAM-staging" get rollout payment-service -o jsonpath='{.spec.template.spec.containers[0].image} {.status.readyReplicas}')" "$IMAGE:v2 2"
+call "$ALICE" GET "/api/v1/environments/$ENV_ID"
+check "staging: environment reports v2 as deployed" "$(jq -r .deployedImage "$BODY")" "$IMAGE:v2"
+call "$ALICE" GET "/api/v1/environments/$ENV_ID/deployments"
+check "staging: release history" "$(jq -c '[.[].status]' "$BODY")" '["ROLLED_BACK","SUCCEEDED","SUCCEEDED"]'
+call "$ALICE" GET "/api/v1/teams/$TEAM/audit-logs?limit=100"
+check "audit trail recorded the rollback" "$(jq '[.items[] | select(.action == "DEPLOYMENT_ROLLED_BACK")] | length' "$BODY")" 1
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "All smoke checks passed"; else echo "$FAILED smoke check(s) failed"; exit 1; fi

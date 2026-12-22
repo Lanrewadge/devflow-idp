@@ -1,0 +1,23 @@
+# Defaults; the deployment worker writes the real values to apps/<team>/<project>/<environment>/values.yaml
+app: ""
+team: ""
+environment: ""
+deploymentId: ""
+workloadVersion: 0
+image: ""
+# rolling, canary or blueGreen
+strategy: rolling
+replicas: 2
+containerPorts: []
+ports: []
+env: []
+resources: {}
+readinessProbe: null
+livenessProbe: null
+# With progressDeadlineAbort, a release whose pods never become ready is aborted and traffic stays on the stable version
+progressDeadlineSeconds: 60
+canary:
+  steps: [25, 50]
+  pauseSeconds: 15
+blueGreen:
+  scaleDownDelaySeconds: 30

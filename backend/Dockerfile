@@ -1,10 +1,10 @@
+# The cache mount keeps Maven downloads between builds, shared with the workers
 FROM eclipse-temurin:25-jdk-alpine AS build
 WORKDIR /src
 COPY .mvn .mvn
 COPY mvnw pom.xml ./
-RUN ./mvnw -B -ntp dependency:go-offline
 COPY src src
-RUN ./mvnw -B -ntp package -DskipTests \
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -ntp package -DskipTests \
     && java -Djarmode=tools -jar target/devflow-backend-*.jar extract --destination /out
 
 FROM eclipse-temurin:25-jre-alpine

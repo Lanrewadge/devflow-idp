@@ -9,16 +9,20 @@
 ![Terraform](https://img.shields.io/badge/Terraform%201.17-7B42BC?logo=terraform&logoColor=white)
 ![Amazon SQS](https://img.shields.io/badge/Amazon%20SQS-FF4F8B?logo=amazonsqs&logoColor=white)
 ![LocalStack](https://img.shields.io/badge/LocalStack%204.12-2D2D86)
+![Kubernetes](https://img.shields.io/badge/Kubernetes%201.34-326CE5?logo=kubernetes&logoColor=white)
+![Argo CD](https://img.shields.io/badge/Argo%20CD%20%2B%20Rollouts-EF7B4D?logo=argo&logoColor=white)
 
 DevFlow lets developers request infrastructure themselves instead of raising tickets with a DevOps team. A developer registers a service, asks for a `staging` environment on AWS, and gets back a workflow ID to follow. The platform then provisions the environment with Terraform and deploys the service to Kubernetes.
 
-The control plane is a **modular monolith** written in **Java 25 and Spring Boot 4**. The slow, risky work (Terraform runs and deployments) runs in separate worker services that talk to it through Amazon SQS. This repository contains **Phase 1, the platform foundation**, and **Phase 2, the provisioning engine**.
+The control plane is a **modular monolith** written in **Java 25 and Spring Boot 4**. The slow, risky work (Terraform runs and deployments) runs in separate worker services that talk to it through Amazon SQS. This repository contains **Phase 1, the platform foundation**, **Phase 2, the provisioning engine**, and **Phase 3, GitOps deployments**.
 
 ## Architecture
 
 DevFlow follows the five-plane layout of an Internal Developer Platform on AWS. DevFlow itself is the **platform orchestrator** in the middle, and it's built here from scratch rather than bought. Solid boxes are built and tested. Dashed boxes are planned for later phases.
 
-The resource plane runs on **LocalStack 4.12** for now, so the whole loop works without an AWS account. EKS and RDS are written in Terraform and checked with `terraform plan`, but LocalStack's free edition can't run them, so they stay dashed.
+The resource plane runs on **LocalStack 4.12** for now, so the whole loop works without an AWS account. EKS and RDS are written in Terraform and checked with `terraform plan`, but LocalStack's free edition can't run them, so they stay dashed. ECR is written and plan-checked the same way.
+
+Workloads run on a local **kind** cluster (Kubernetes 1.34, the same minor version as the EKS module) with **Argo CD** and **Argo Rollouts**. A **Gitea** server in Docker Compose holds the GitOps repository, and a local registry stands in for ECR.
 
 ```mermaid
 flowchart TB
@@ -43,11 +47,13 @@ flowchart TB
     TW[Terraform worker]
     DW[Deployment worker]
     TP[Temporal]
-    ARGO[Argo CD]
+    ARGO[Argo CD + Argo Rollouts]
+    GO[GitOps repo: Gitea locally]
   end
 
   subgraph RP[Resource plane]
     direction LR
+    KIND[kind cluster: Kubernetes 1.34]
     EKS[Amazon EKS]
     RDS[(Amazon RDS PostgreSQL)]
     R53[Route 53]
@@ -68,6 +74,7 @@ flowchart TB
   DEV -- OIDC token --> ORC
   UI -.-> ORC
   APP -.-> CI
+  APP -- PUT score.yaml --> ORC
   CI -. push image .-> ECR
   ECR -.-> ORC
   ORC --- PG
@@ -75,14 +82,18 @@ flowchart TB
   ORC -- jobs via outbox --> Q
   Q --> TW
   TW -- status events --> Q
-  Q -.-> DW
+  Q -- deployment jobs --> DW
+  DW -- deployment events --> Q
   ORC -.-> TP
   PLAT --> TW
   TW -. terraform apply .-> EKS
   TW -.-> RDS
   TW -- terraform apply --> R53
   TW -- state, lock, plans --> S3
-  DW -. Score to Helm .-> ARGO
+  DW -- Score to Helm values, git commit --> GO
+  GO --> ARGO
+  ARGO -- sync --> KIND
+  DW -- watch Rollout health --> KIND
   ARGO -.-> EKS
   ORC -. dynamic credentials .-> VAULT
   EKS -. metrics, traces, logs .-> OBS
@@ -104,11 +115,12 @@ flowchart TB
   class ORC app
   class PG,S3 data
   class KC sec
-  class Q ci
+  class Q,APP,GO ci
   class PLAT,TW iac
-  class R53 cloud
-  class UI,DW,ARGO,OBS appPlanned
-  class APP,CI,ECR,TP ciPlanned
+  class R53,KIND cloud
+  class DW,ARGO app
+  class UI,OBS appPlanned
+  class CI,ECR,TP ciPlanned
   class EKS cloudPlanned
   class RDS dataPlanned
   class VAULT secPlanned
@@ -131,7 +143,10 @@ flowchart TB
 | Terraform worker | **Java 25, Spring Boot 4**, Terraform 1.17 | Same language as the control plane, so one toolchain and one test setup |
 | Local cloud | **LocalStack 4.12** (free edition) | Real Terraform and AWS APIs in CI with no AWS account or bill |
 | Long-running workflows | **Temporal** | Durable retries, timeouts, cancellation and crash recovery |
-| Registry and CD | **Amazon ECR**, **Argo CD** | GitOps deployments to EKS |
+| Registry and CD | **Amazon ECR**, **Argo CD**, **Argo Rollouts** | GitOps deployments to EKS, with rolling, blue-green and canary releases that abort on failed health checks |
+| Deployment worker | **Java 25, Spring Boot 4**, **JGit** | Commits Helm values to the GitOps repo without shelling out to `git`, and watches the Rollout through the Kubernetes API |
+| Local Kubernetes | **kind** with a local registry | The same Kubernetes minor version as EKS, in CI, with no cloud account |
+| GitOps repo | **Gitea** (local) | A real Git server Argo CD can poll, in the same Compose stack. Any Git host works in production |
 | Resources | **EKS**, **RDS PostgreSQL**, **Route 53**, S3 state | Compute, data, DNS and Terraform remote state |
 | Identity | **Keycloak** (OIDC) | Standard tokens. Any OIDC provider works |
 | Secrets | **HCP Vault** | Short-lived dynamic database credentials, rotation and audited access, on any cloud |
@@ -173,6 +188,47 @@ sequenceDiagram
   A-->>D: event: status SUCCEEDED (Server-Sent Events)
 ```
 
+### Releasing a workload
+
+A deployment is a Git commit. The worker never runs `kubectl apply`: Argo CD syncs the commit and Argo Rollouts runs the release. If the Rollout fails its health checks, the worker commits the previous values back.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant D as Developer
+  participant A as DevFlow API
+  participant Q as SQS FIFO queues
+  participant W as Deployment worker
+  participant G as GitOps repo (Gitea)
+  participant C as Argo CD
+  participant K as Argo Rollouts on Kubernetes
+  D->>A: PUT /projects/{id}/workload (score.yaml)
+  A->>A: Validate Score, store a new version only if it changed
+  D->>A: POST /environments/{id}/deployments {image, strategy} + Idempotency-Key
+  A->>A: Environment READY, image pinned, limits fit the environment, one active release
+  A-->>D: 202 Accepted, Location: /workflows/{id}
+  A-)Q: Outbox relay publishes the job (message group = environment)
+  Q-)W: Deliver the job
+  W->>W: Render Score + environment outputs into Helm values
+  W->>G: Commit values.yaml with a Deploy-Id trailer (skipped if already there)
+  W-)Q: COMMITTED event with the commit SHA
+  C->>G: Poll and sync the Application
+  C->>K: Apply the Rollout and Services
+  loop every few seconds
+    W->>K: Read Rollout status (read-only token)
+  end
+  alt Healthy
+    W-)Q: SUCCEEDED
+    Q-)A: Deployment SUCCEEDED, environment shows the new image
+  else Degraded, aborted or timed out
+    W->>G: Commit the previous values.yaml back (Rollback-Of trailer)
+    C->>K: Sync the old version
+    W->>K: Wait for the Rollout to recover
+    W-)Q: ROLLED_BACK with the revert commit
+    Q-)A: Deployment ROLLED_BACK, workflow FAILED, last good image kept
+  end
+```
+
 ## API, one style per service
 
 Each module exposes the API style that fits what it does:
@@ -186,6 +242,8 @@ Each module exposes the API style that fits what it does:
 | 📦 Projects | `POST /teams/{slug}/projects`, `GET /projects?team=&runtime=`, `GET /projects/{id}` | **Synchronous** registration: `201 Created` |
 | 🏗️ Environments | `POST /projects/{id}/environments`, `GET /environments/{id}` | **Asynchronous** command: `202 Accepted` + workflow, needs an `Idempotency-Key` |
 | 🔄 Workflows | `GET /workflows/{id}`, `GET /workflows/{id}/events` | Poll, or **stream** status with Server-Sent Events. Jobs include the plan's changes and outputs |
+| 🧩 Workloads | `PUT /projects/{id}/workload`, `GET /projects/{id}/workload` | **Versioned upsert** of a `score.yaml` body: `201` for a new version, `200` if nothing changed. Unknown fields get `422` |
+| 🚀 Deployments | `POST /environments/{id}/deployments`, `GET /environments/{id}/deployments` | **Asynchronous** command: `202 Accepted` + workflow, needs an `Idempotency-Key`. Strategy `ROLLING`, `BLUE_GREEN` or `CANARY` |
 | ✅ Reviews | `POST /provisioning-jobs/{id}/review` | **Four-eyes** command: `{"decision":"APPROVE"}` or `REJECT`, by a `MAINTAINER` or `OWNER` who didn't request the job |
 | 🧾 Audit | `GET /teams/{slug}/audit-logs?before=&limit=` | Read-only, **cursor-paginated**, append-only underneath |
 
@@ -221,7 +279,20 @@ curl -X POST http://127.0.0.1:8090/api/v1/projects/$PROJECT/environments \
 - **State locking:** the S3 backend uses native lock files (`use_lockfile`), so no DynamoDB lock table is needed.
 - **Secrets:** RDS uses `manage_master_user_password`, so the password lives in Secrets Manager and never in Terraform state. Sensitive outputs are hidden from the API.
 
-The full schema is in [docs/database.md](docs/database.md), with 15 tables.
+The full schema is in [docs/database.md](docs/database.md), with 16 tables.
+
+## Hard problems handled in Phase 3
+
+- **Unpinned images:** the image must carry a tag or a digest, and `latest` is refused with `422`, so a rollback always has an exact version to return to.
+- **Two releases at once:** a partial unique index allows only one `PENDING` or `IN_PROGRESS` deployment per environment, and jobs for one environment share a FIFO message group.
+- **Repeated jobs and events:** each commit carries a `Deploy-Id` trailer, so a redelivered job finds its commit and doesn't commit twice. Deployment events are deduplicated in `processed_events`, and events for a release that has already finished are ignored.
+- **Bad releases:** Argo Rollouts aborts when readiness probes fail before the progress deadline. The worker sees `Degraded` or an abort (or a 6 minute timeout), commits the previous `values.yaml` back, waits for the Rollout to become healthy again, and marks the deployment `ROLLED_BACK`. A failed first release removes its app directory instead.
+- **Git is the source of truth:** a rollback is a new commit, not a `kubectl` command, so Argo CD's self-heal doesn't undo it and the history shows what happened and why.
+- **Resource limits:** the Score `limits` must fit the CPU and memory requested for the environment, or the API returns `422` before anything is committed.
+- **Least privilege:** the worker's Kubernetes token can only `get`, `list` and `watch` Rollouts. Argo CD's project only allows the workload kinds into team namespaces.
+- **Hardened pods:** the chart runs containers as non-root with a read-only root filesystem and no privilege escalation.
+- **Production:** only a `MAINTAINER` or `OWNER` can deploy to production, and production runs 3 replicas.
+- **No user data in API logs:** log lines carry only IDs. Unexpected errors are logged as an error ID with the exception types and source line, never the message, because messages can hold SQL row values or emails. A test fails if a user's email, subject or name shows up in the API's output.
 
 ## Roadmap
 
@@ -229,44 +300,64 @@ The full schema is in [docs/database.md](docs/database.md), with 15 tables.
 |---|---|---|
 | 1 | Spring Boot control plane, PostgreSQL schema, OIDC + RBAC, teams, projects, catalog, environment requests, workflows, audit, Docker Compose, CI | ✅ Built and tested |
 | 2 | Terraform worker fed by SQS FIFO (with DLQs) through a transactional outbox. AWS provisioning on LocalStack of VPC, subnets, security groups and Route 53, with EKS and RDS PostgreSQL checked by `terraform plan`. S3 remote state with native locking. Plan → four-eyes approval → apply | ✅ Built and tested |
-| 3 | Score workloads (`score.yaml`) turned into Helm releases, images in ECR, Argo CD GitOps, rolling, blue-green and canary releases, automatic rollback | 🔜 Next |
-| 4 | Temporal workflows, HCP Vault dynamic credentials and rotation, drift detection, failure recovery | Planned |
+| 3 | Score workloads (`score.yaml`) turned into Helm values, a deployment worker that commits to a GitOps repo, Argo CD and Argo Rollouts on kind, rolling, blue-green and canary releases, automatic rollback on failed health checks, ECR checked by `terraform plan` | ✅ Built and tested |
+| 4 | Temporal workflows, HCP Vault dynamic credentials and rotation, drift detection, failure recovery | 🔜 Next |
 | 5 | Prometheus, Grafana, OpenTelemetry, Loki, cost tracking, usage quotas, multi-tenancy, billing, Next.js dashboard | Planned |
 
 ## Run locally
 
-You need Docker. Java 25 is only needed to run the tests outside Docker.
+You need Docker, [kind](https://kind.sigs.k8s.io/) 0.33 and `kubectl`. Java 25 is only needed to run the tests outside Docker.
 
 ```bash
-cd backend && ./mvnw verify && cd ..                       # 15 integration tests: PostgreSQL 17 + LocalStack SQS
-cd workers/terraform-worker && ./mvnw verify && cd ../..   # 5 worker tests
-docker compose up -d --build --wait     # PostgreSQL, Keycloak, LocalStack, platform Terraform, API on 127.0.0.1:8090, worker
-bash scripts/smoke-test.sh              # 44 end-to-end checks, including real Terraform runs on LocalStack
-docker compose run --rm --entrypoint sh platform-init /infrastructure/scripts/plan-paid-services.sh   # EKS and RDS plan check
-docker compose down -v
+cd backend && ./mvnw verify && cd ..                          # 22 tests: PostgreSQL 17 + LocalStack SQS
+cd workers/terraform-worker && ./mvnw verify && cd ../..      # 5 Terraform worker tests
+cd workers/deployment-worker && ./mvnw verify && cd ../..     # 11 deployment worker tests, against a real Git repo
+bash scripts/cluster-up.sh              # kind cluster, local registry on 127.0.0.1:5001, Argo CD, Argo Rollouts
+docker compose up -d --build --wait     # PostgreSQL, Keycloak, LocalStack, Gitea, platform Terraform, API on 127.0.0.1:8090, workers
+bash scripts/smoke-test.sh              # 62 end-to-end checks: Terraform on LocalStack, then three releases and a rollback on kind
+docker compose run --rm --entrypoint sh platform-init /infrastructure/scripts/plan-paid-services.sh   # EKS, RDS and ECR plan check
+docker compose down -v && bash scripts/cluster-down.sh
 ```
+
+Gitea is on http://127.0.0.1:3000 (user `devflow`, password `gitops-local-only`), and the GitOps repo is `devflow/gitops`. Run `cluster-up.sh` before Compose: Gitea and the deployment worker join the `kind` Docker network so Argo CD and the worker can reach each other.
 
 The first `up` downloads the AWS provider for Terraform (about 170 MB). It's kept in the `tf-plugins` volume, which `down -v` deletes.
 
 ```mermaid
 flowchart LR
-  LS[LocalStack 4.12] --> INIT[platform-init: bootstrap + platform Terraform]
-  INIT --> API[DevFlow API]
-  INIT --> TW[Terraform worker]
-  PG[(PostgreSQL 17)] --> API
-  KC[Keycloak 26.6] --> API
-  API -- SQS --> TW
-  TW -- SQS --> API
+  subgraph COMPOSE[Docker Compose]
+    LS[LocalStack 4.12] --> INIT[platform-init: bootstrap + platform Terraform]
+    INIT --> API[DevFlow API]
+    INIT --> TW[Terraform worker]
+    PG[(PostgreSQL 17)] --> API
+    KC[Keycloak 26.6] --> API
+    API -- SQS --> TW
+    TW -- SQS --> API
+    GT[Gitea] --> GI[gitops-init: repo + chart]
+    API -- SQS --> DW[Deployment worker]
+    DW -- SQS --> API
+    DW -- commit --> GT
+  end
+  subgraph KIND[kind cluster]
+    ARGO[Argo CD] --> RO[Argo Rollouts + workloads]
+  end
+  REG[(Registry 127.0.0.1:5001)] --> RO
+  GT --> ARGO
+  DW -- watch --> RO
   classDef app fill:#00C853,stroke:#00843a,color:#fff
   classDef iac fill:#7B42BC,stroke:#4b2475,color:#fff
   classDef cloud fill:#FFD600,stroke:#a68b00,color:#3d3300
   classDef data fill:#FF9800,stroke:#b36b00,color:#fff
   classDef sec fill:#E53935,stroke:#8e1c1a,color:#fff
-  class API app
-  class INIT,TW iac
+  classDef ci fill:#2088FF,stroke:#0b4fa8,color:#fff
+  class API,DW,ARGO,RO app
+  class INIT,TW,GI iac
   class LS cloud
-  class PG data
+  class PG,REG data
   class KC sec
+  class GT ci
+  style COMPOSE fill:#eceff1,stroke:#90a4ae
+  style KIND fill:#e3f2fd,stroke:#64b5f6
 ```
 
 Local Keycloak users (realm `devflow`, client `devflow-cli`). These passwords are for local development only:
@@ -287,17 +378,23 @@ TOKEN=$(curl -s -d grant_type=password -d client_id=devflow-cli -d username=alic
 
 | File | Trigger | What it does |
 |---|---|---|
-| `.github/workflows/ci.yml` | PRs and pushes to `main` | `backend`: `mvn verify` with Testcontainers. `worker`: `mvn verify`. `terraform`: `fmt -check` and `validate` on every root. `stack`: the full Docker Compose stack, the smoke test and the EKS and RDS plan check |
+| `.github/workflows/ci.yml` | PRs and pushes to `main` | `backend`: `mvn verify` with Testcontainers. `worker`: `mvn verify` for both workers. `terraform`: `fmt -check` and `validate` on every root. `chart`: `helm lint` and a render for each strategy. `stack`: a kind cluster with Argo CD, the full Docker Compose stack, the smoke test and the EKS, RDS and ECR plan check |
 
 ## Status
 
-- **Verified locally:** backend `mvn verify` (15 integration tests), worker `mvn verify` (5 tests), `terraform fmt` and `validate`, and the Docker Compose stack with real Terraform runs on LocalStack 4.12 (44/44 smoke checks, plus the EKS and RDS plan check).
-- **Not run against real AWS:** everything is applied to LocalStack. EKS and RDS are only checked with `terraform plan`.
+- **Verified locally:** backend `mvn verify` (22 tests), Terraform worker `mvn verify` (5 tests), deployment worker `mvn verify` (11 tests), `helm lint`, `terraform fmt` and `validate`, and the full stack with real Terraform runs on LocalStack 4.12 and real releases on kind (62/62 smoke checks, plus the EKS, RDS and ECR plan check).
+- **Not run against real AWS:** everything is applied to LocalStack and kind. EKS, RDS and ECR are only checked with `terraform plan`.
 
 ## Limitations
 
 - The local Keycloak realm enables the password grant so scripts can get tokens. A real deployment would use the authorisation code flow with PKCE for the portal, and client credentials for automation.
-- LocalStack's free edition has no EKS or RDS, so the worker skips RDS locally (`DEVFLOW_UNSUPPORTED_SERVICES=rds`) and says so in the plan summary. EKS is off unless `enable_eks=true`.
+- LocalStack's free edition has no EKS, RDS or ECR, so the worker skips RDS and ECR locally (`DEVFLOW_UNSUPPORTED_SERVICES=rds,ecr`) and says so in the plan summary. EKS is off unless `enable_eks=true`.
 - If a worker crashes during an apply, the S3 lock file can stay behind and needs a manual `terraform force-unlock`.
 - There's no destroy endpoint yet, and a cancelled environment can't be requested again under the same name.
 - There's no frontend yet. The brief puts the dashboard after the provisioning engine.
+- There's no ingress controller yet, so the `dns` resource resolves to the Route 53 name but no traffic reaches the pods from outside the cluster.
+- Canary weights follow the replica count (no traffic router), so with 2 replicas a 25% step really means 1 of 2 pods.
+- Rollback only reacts to failed health checks. Metric-based analysis (error rate, latency) needs Prometheus, which comes in Phase 5.
+- The application CI pipeline that builds images and pushes them to ECR isn't built. The smoke test builds and pushes to the local registry itself.
+- Locally the deployment worker uses a long-lived ServiceAccount token. On EKS it would use a projected token through IRSA or EKS Pod Identity.
+- Production deployments need a `MAINTAINER`, but they don't go through four-eyes approval like production infrastructure does.

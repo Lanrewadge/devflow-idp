@@ -10,6 +10,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class Outbox {
 
     public static final String PROVISIONING_JOBS = "provisioning-jobs";
+    public static final String DEPLOYMENT_JOBS = "deployment-jobs";
 
     private final JdbcClient jdbc;
     private final JsonMapper json;

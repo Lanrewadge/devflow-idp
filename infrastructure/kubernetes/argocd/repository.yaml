@@ -1,0 +1,13 @@
+# Read access to the local Gitea repository; the password is for local development only
+apiVersion: v1
+kind: Secret
+metadata:
+  name: devflow-gitops
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+stringData:
+  type: git
+  url: http://gitea:3000/devflow/gitops.git
+  username: devflow
+  password: gitops-local-only

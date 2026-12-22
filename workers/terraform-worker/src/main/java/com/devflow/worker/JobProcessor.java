@@ -3,6 +3,7 @@ package com.devflow.worker;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -119,12 +120,19 @@ public class JobProcessor {
         variables.put("state_bucket", props.stateBucket());
         variables.put("local_endpoint", props.local() ? props.awsEndpoint() : "");
         variables.put("enable_rds", props.supports("rds"));
+        variables.put("enable_ecr", props.supports("ecr"));
         return variables;
     }
 
     private String skippedNote(Map<String, Object> variables) {
-        return Boolean.FALSE.equals(variables.get("enable_rds")) && "postgresql".equals(variables.get("database"))
-                ? " (RDS skipped: not available on this target)" : "";
+        List<String> skipped = new ArrayList<>();
+        if (Boolean.FALSE.equals(variables.get("enable_rds")) && "postgresql".equals(variables.get("database"))) {
+            skipped.add("RDS");
+        }
+        if (Boolean.FALSE.equals(variables.get("enable_ecr"))) {
+            skipped.add("ECR");
+        }
+        return skipped.stream().map(s -> " (" + s + " skipped: not available on this target)").reduce("", String::concat);
     }
 
     private Optional<String> read(String key) {
