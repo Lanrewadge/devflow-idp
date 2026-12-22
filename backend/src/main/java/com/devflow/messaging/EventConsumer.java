@@ -15,7 +15,7 @@ public abstract class EventConsumer implements SmartLifecycle {
     private final Queues queues;
     private final String queue;
     private volatile boolean running;
-    private Thread thread;
+    private volatile Thread thread;
 
     protected EventConsumer(SqsClient sqs, Queues queues, String queue) {
         this.sqs = sqs;
@@ -27,16 +27,17 @@ public abstract class EventConsumer implements SmartLifecycle {
 
     @Override
     public void start() {
+        Thread poller = Thread.ofVirtual().name(getClass().getSimpleName()).unstarted(this::loop);
+        thread = poller;
         running = true;
-        thread = Thread.ofVirtual().name(getClass().getSimpleName()).start(this::loop);
+        poller.start();
     }
 
     @Override
     public void stop() {
+        // No interrupt: an aborted receive can strand delivered messages until the visibility timeout ends
         running = false;
-        if (thread != null) {
-            thread.interrupt();
-        }
+        thread = null;
     }
 
     @Override
@@ -45,7 +46,7 @@ public abstract class EventConsumer implements SmartLifecycle {
     }
 
     private void loop() {
-        while (running) {
+        while (current()) {
             try {
                 String url = queues.url(queue);
                 for (Message message : sqs.receiveMessage(r -> r.queueUrl(url).maxNumberOfMessages(10).waitTimeSeconds(5)).messages()) {
@@ -57,12 +58,16 @@ public abstract class EventConsumer implements SmartLifecycle {
                     }
                 }
             } catch (RuntimeException e) {
-                if (running) {
+                if (current()) {
                     log.warn("Polling {} failed: {}", queue, SafeLog.describe(e));
                     sleepQuietly();
                 }
             }
         }
+    }
+
+    private boolean current() {
+        return running && thread == Thread.currentThread();
     }
 
     private void sleepQuietly() {
