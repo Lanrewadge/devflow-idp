@@ -8,10 +8,12 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 
 import com.devflow.messaging.Queues;
 import com.jayway.jsonpath.JsonPath;
+import io.temporal.client.WorkflowClient;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -71,6 +73,9 @@ class DeploymentIntegrationTest {
     @Autowired
     JsonMapper json;
 
+    @Autowired
+    WorkflowClient temporal;
+
     record Project(String team, String id) {
     }
 
@@ -112,6 +117,9 @@ class DeploymentIntegrationTest {
         String environmentId = environment(project, name);
         String jobId = jdbc.sql("SELECT j.id::text FROM provisioning_jobs j JOIN workflows w ON w.id = j.workflow_id WHERE w.environment_id = CAST(:e AS uuid)")
                 .param("e", environmentId).query(String.class).single();
+        // Events only reach a started workflow; earlier ones would wait for SQS redelivery
+        await(() -> jdbc.sql("SELECT engine_workflow_id IS NOT NULL FROM workflows WHERE environment_id = CAST(:e AS uuid)")
+                .param("e", environmentId).query(Boolean.class).single());
         terraformEvent(jobId, "PLANNED", Map.of("planSummary", "2 to add, 0 to change, 0 to destroy"));
         await(() -> "APPLYING".equals(jdbc.sql("SELECT status FROM provisioning_jobs WHERE id = CAST(:j AS uuid)").param("j", jobId).query(String.class).single()));
         terraformEvent(jobId, "APPLIED", Map.of("resources", List.of(), "outputs",
@@ -269,8 +277,8 @@ class DeploymentIntegrationTest {
         Thread.sleep(1_500);
         assertThat((String) JsonPath.read(get(as("alice"), "/api/v1/workflows/" + workflowId), "$.status")).as("terminal stays terminal").isEqualTo("SUCCEEDED");
         assertThat((String) JsonPath.read(get(as("alice"), "/api/v1/environments/" + staging), "$.deployedImage")).isEqualTo("localhost:5001/payment-service:v1");
-        assertThat(jdbc.sql("SELECT count(*) FROM processed_events WHERE deployment_id = CAST(:d AS uuid)").param("d", deploymentId).query(Integer.class).single())
-                .as("the duplicate COMMITTED was dropped").isEqualTo(4);
+        assertThat(temporal.newUntypedWorkflowStub("deploy-" + workflowId, Optional.empty(), Optional.empty()).query("eventsReceived", Integer.class))
+                .as("the duplicate COMMITTED was dropped").isEqualTo(3);
     }
 
     @Test
@@ -279,11 +287,13 @@ class DeploymentIntegrationTest {
         String staging = readyEnvironment(p, "staging");
         score(as("alice"), p.id(), SCORE, 201);
         String first = deploy(as("alice"), staging, UUID.randomUUID().toString(), "localhost:5001/payment-service:v1", "ROLLING", 202);
+        awaitDeploymentMessage(JsonPath.read(first, "$.deploymentId"));
         deploymentEvent(JsonPath.read(first, "$.deploymentId"), "SUCCEEDED", Map.of("gitCommit", "aaa1111"));
         awaitWorkflow(JsonPath.read(first, "$.workflowId"), "SUCCEEDED");
 
         String second = deploy(as("alice"), staging, UUID.randomUUID().toString(), "localhost:5001/payment-service:v2", "BLUE_GREEN", 202);
         String deploymentId = JsonPath.read(second, "$.deploymentId");
+        awaitDeploymentMessage(deploymentId);
         deploymentEvent(deploymentId, "COMMITTED", Map.of("gitCommit", "bbb2222"));
         deploymentEvent(deploymentId, "ATTEMPT_FAILED", Map.of("attempt", 1, "error", "git push timed out"));
         deploymentEvent(deploymentId, "ROLLED_BACK", Map.of("attempt", 2, "error", "Readiness probe failed: preview pods never became ready",

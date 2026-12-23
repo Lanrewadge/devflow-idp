@@ -55,3 +55,26 @@ devflow:
     events-queue: devflow-provisioning-events.fifo
     deployment-jobs-queue: devflow-deployment-jobs.fifo
     deployment-events-queue: devflow-deployment-events.fifo
+  temporal:
+    target: ${DEVFLOW_TEMPORAL_TARGET:localhost:7233}
+    namespace: ${DEVFLOW_TEMPORAL_NAMESPACE:default}
+    worker-enabled: ${DEVFLOW_TEMPORAL_WORKER_ENABLED:true}
+    timeouts:
+      plan: ${DEVFLOW_PLAN_TIMEOUT:30m}
+      apply: ${DEVFLOW_APPLY_TIMEOUT:60m}
+      approval: ${DEVFLOW_APPROVAL_TIMEOUT:72h}
+      deploy: ${DEVFLOW_DEPLOY_TIMEOUT:30m}
+      drift: ${DEVFLOW_DRIFT_TIMEOUT:15m}
+    drift:
+      schedule-enabled: ${DEVFLOW_DRIFT_SCHEDULE_ENABLED:true}
+      interval: ${DEVFLOW_DRIFT_INTERVAL:6h}
+  vault:
+    enabled: ${DEVFLOW_VAULT_ENABLED:false}
+    address: ${DEVFLOW_VAULT_ADDR:http://localhost:8200}
+    role-id-file: ${DEVFLOW_VAULT_ROLE_ID_FILE:/var/run/devflow/vault/role-id}
+    secret-id-file: ${DEVFLOW_VAULT_SECRET_ID_FILE:/var/run/devflow/vault/secret-id}
+    credentials-path: database/creds/devflow-api
+    # Rotate after two thirds of the lease; the old user keeps working for the grace period, then Vault drops it
+    rotate-at: 0.66
+    revoke-grace: ${DEVFLOW_VAULT_REVOKE_GRACE:30s}
+    check-interval: 15s

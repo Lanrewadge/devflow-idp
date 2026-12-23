@@ -81,6 +81,19 @@ public class GitOpsRepository {
         }
     }
 
+    /** A file as it is on the branch head now, or empty when it does not exist. */
+    public synchronized Optional<String> current(String path) {
+        try {
+            sync();
+            Path file = repo().getRepository().getWorkTree().toPath().resolve(path);
+            return Files.exists(file) ? Optional.of(Files.readString(file)) : Optional.empty();
+        } catch (GitAPIException e) {
+            throw new IllegalStateException("GitOps repository error: " + e.getMessage(), e);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     /** A file as it was in the parent of the given commit, or empty when it did not exist yet. */
     public synchronized Optional<String> beforeCommit(String commitId, String path) {
         try (RevWalk walk = new RevWalk(repo().getRepository()); ObjectReader reader = repo().getRepository().newObjectReader()) {

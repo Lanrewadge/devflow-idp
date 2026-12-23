@@ -215,5 +215,148 @@ check "staging: release history" "$(jq -c '[.[].status]' "$BODY")" '["ROLLED_BAC
 call "$ALICE" GET "/api/v1/teams/$TEAM/audit-logs?limit=100"
 check "audit trail recorded the rollback" "$(jq '[.items[] | select(.action == "DEPLOYMENT_ROLLED_BACK")] | length' "$BODY")" 1
 
+echo "--- Phase 4: Temporal workflows, Vault-issued database credentials, drift detection and reconcile"
+temporal() { # Temporal CLI inside the dev server container
+  docker compose exec -T temporal temporal "$@"
+}
+psql_in() { # compose-service user database sql -> prints the result
+  docker compose exec -T "$1" psql -U "$2" -d "$3" -tAc "$4" | tr -d '\r'
+}
+eventually() { # seconds expected command...; prints the command's last output
+  local deadline=$((SECONDS + $1)) want=$2 out=""
+  shift 2
+  while :; do
+    out=$("$@" 2>/dev/null)
+    if [ "$out" = "$want" ] || [ "$SECONDS" -ge "$deadline" ]; then break; fi
+    sleep 5
+  done
+  echo "$out"
+}
+await_api() {
+  for i in $(seq 40); do
+    call "" GET /actuator/health/readiness
+    [ "$CODE" = 200 ] && break
+    sleep 3
+  done
+}
+drift_check() { # environment-id idempotency-key; sets CHECK to the latest check after it finishes
+  call "$ALICE" POST "/api/v1/environments/$1/drift-checks" "" "$2"
+  expect "drift check requested ($2)" 202
+  await_status "$ALICE" "$(jq -r .workflowId "$BODY")" SUCCEEDED 300 >/dev/null
+  call "$ALICE" GET "/api/v1/environments/$1/drift-checks?limit=1"
+  CHECK=$(jq -c '.[0]' "$BODY")
+}
+
+ALICE=$(token alice alice-local-only)
+DAVE=$(token dave dave-local-only)
+ADMIN=$(token admin admin-local-only)
+call "$ALICE" GET "/api/v1/workflows/$WORKFLOW"
+check "staging: provisioning ran as a Temporal workflow" "$(jq -r .engineWorkflowId "$BODY")" "provision-$WORKFLOW"
+check "Temporal history shows it completed" \
+  "$(temporal workflow describe --workflow-id "provision-$WORKFLOW" --output json | jq -r .workflowExecutionInfo.status | grep -ci completed)" 1
+check "the drift sweep is scheduled in Temporal" "$(temporal schedule describe --schedule-id devflow-drift-sweep >/dev/null 2>&1 && echo yes)" yes
+
+call "$ALICE" GET /api/v1/admin/database-credentials
+expect "only platform admins see the control plane's database user" 403
+call "$ADMIN" GET /api/v1/admin/database-credentials
+expect "control plane database credentials" 200
+OLD_USER=$(jq -r .username "$BODY")
+check "the API runs as a Vault-issued Postgres user" "$([[ $OLD_USER == v-approle-devflow-* ]] && echo yes)" yes
+call "$ADMIN" POST /api/v1/admin/database-credentials/rotate
+expect "admin rotates them on demand" 200
+check "rotation swapped in a new Postgres user" "$(jq -r --arg old "$OLD_USER" '.username != $old and (.username | startswith("v-approle-devflow-"))' "$BODY")" true
+call "$ALICE" GET "/api/v1/projects/$PROJECT"
+expect "requests keep working on the new user" 200
+check "the old user is dropped after the grace period" \
+  "$(eventually 120 0 psql_in db devflow devflow "SELECT count(*) FROM pg_roles WHERE rolname = '$OLD_USER'")" 0
+
+call "$ADMIN" PATCH "/api/v1/teams/$TEAM" '{"projectQuota":2}'
+expect "platform admin raises the quota to 2" 200
+call "$ALICE" POST "/api/v1/teams/$TEAM/projects" '{"name":"ledger-service","runtime":"go","database":"postgresql"}'
+expect "register project ledger-service" 201
+LEDGER=$(jq -r .id "$BODY")
+call "$DAVE" POST "/api/v1/projects/$LEDGER/environments" "$(env_body development 250m)" "smoke-$(date +%s)-ledger-dev"
+expect "ledger-service: request development" 202
+LEDGER_WF=$(jq -r .workflowId "$BODY")
+docker compose restart backend >/dev/null 2>&1
+await_api
+expect "control plane restarted mid-workflow" 200
+check "ledger-service: the workflow carried on after the restart" "$(await_status "$DAVE" "$LEDGER_WF" SUCCEEDED 420)" SUCCEEDED
+call "$DAVE" GET "/api/v1/workflows/$LEDGER_WF"
+LEDGER_ENV=$(jq -r .environmentId "$BODY")
+LEDGER_DB=$(jq -r .provisioningJob.outputs.database_name "$BODY")
+check "ledger-service: Vault role for the environment" "$(jq -r .provisioningJob.outputs.vault_auth_role "$BODY")" "env-$TEAM-ledger-service-development"
+call "$DAVE" GET "/api/v1/environments/$LEDGER_ENV"
+check "ledger-service: credentials are issued by Vault" "$(jq -r .databaseCredentials.provider "$BODY")" VAULT
+
+LEDGER_IMAGE=localhost:5001/ledger-service:v1
+docker build -q -t "$LEDGER_IMAGE" examples/ledger-service >/dev/null && docker push -q "$LEDGER_IMAGE" >/dev/null
+CODE=$(curl -s -o "$BODY" -w '%{http_code}' --max-time 15 -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/yaml' \
+  --data-binary @examples/ledger-service/score.yaml "$BASE/api/v1/projects/$LEDGER/workload")
+expect "register ledger-service score.yaml" 201
+release "$LEDGER_ENV" "$LEDGER_IMAGE" ROLLING
+expect "ledger-service: release v1 is accepted" 202
+check "ledger-service: v1 is live" "$(await_status "$ALICE" "$RELEASE" SUCCEEDED 300)" SUCCEEDED
+LEDGER_NS="$TEAM-development"
+secret() { # key -> decoded value of the Secret the Vault Secrets Operator keeps in sync
+  kube -n "$LEDGER_NS" get secret ledger-service-db -o "jsonpath={.data.$1}" | base64 -d
+}
+check "ledger-service: DB_PASSWORD comes from the synced Secret, not the manifest" \
+  "$(kube -n "$LEDGER_NS" get rollout ledger-service -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="DB_PASSWORD")].valueFrom.secretKeyRef.name}')" ledger-service-db
+DB_USER=$(secret username)
+check "ledger-service: Vault issued a user through Kubernetes auth" "$([[ $DB_USER == v-kubernet-* ]] && echo yes)" yes
+check "ledger-service: the synced credentials log in and act as the database owner" \
+  "$(docker compose exec -T -e PGPASSWORD="$(secret password)" workload-db psql -h 127.0.0.1 -U "$DB_USER" -d "$LEDGER_DB" -tAc 'CREATE TABLE IF NOT EXISTS entries (id int); SELECT current_user' | tr -d '\r')" "${LEDGER_DB}_owner"
+check "ledger-service: other environments' users cannot connect" \
+  "$(docker compose exec -T -e PGPASSWORD="$(secret password)" workload-db psql -h 127.0.0.1 -U "$DB_USER" -d "${TEAM//-/_}_payment_service_staging" -tAc 'SELECT 1' >/dev/null 2>&1 && echo connected || echo refused)" refused
+rotated() { [ "$(secret username)" != "$DB_USER" ] && echo yes; }
+check "ledger-service: the Secret gets a new user before the lease runs out" "$(eventually 240 yes rotated)" yes
+check "ledger-service: the old user is revoked when its lease ends" \
+  "$(eventually 180 0 psql_in workload-db postgres postgres "SELECT count(*) FROM pg_roles WHERE rolname = '$DB_USER'")" 0
+
+drift_check "$ENV_ID" "smoke-$ENV_ID-drift-before"
+check "staging: an untouched environment has no drift" "$(jq -r .status <<< "$CHECK")" CLEAN
+aws_local ec2 create-tags --resources "$SG" --tags Key=owner,Value=changed-by-hand >/dev/null
+VALUES="http://127.0.0.1:3000/api/v1/repos/devflow/gitops/contents/apps/$TEAM/payment-service/staging/values.yaml"
+FILE=$(curl -s -u devflow:gitops-local-only "$VALUES")
+EDITED=$(jq -r .content <<< "$FILE" | base64 -d | sed "s|^image: .*|image: \"$IMAGE:v1\"|" | base64 -w0)
+check "someone commits an image straight to the GitOps repository" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -u devflow:gitops-local-only -X PUT -H 'Content-Type: application/json' \
+    --data "{\"message\":\"Hotfix by hand\",\"sha\":$(jq .sha <<< "$FILE"),\"content\":\"$EDITED\"}" "$VALUES")" 200
+staging_image() { kube -n "$TEAM-staging" get rollout payment-service -o jsonpath='{.spec.template.spec.containers[0].image}'; }
+check "Argo CD synced the out-of-band commit" "$(eventually 120 "$IMAGE:v1" staging_image)" "$IMAGE:v1"
+drift_check "$ENV_ID" "smoke-$ENV_ID-drift-tampered"
+check "staging: drift detected" "$(jq -r .status <<< "$CHECK")" DRIFTED
+check "staging: Terraform drift names the security group" \
+  "$(jq '[.terraform[] | select(.address == "module.environment.aws_security_group.app")] | length' <<< "$CHECK")" 1
+check "staging: Kubernetes drift names the GitOps commit and the Rollout" \
+  "$(jq -c '[.kubernetes[] | select(.field == "image") | .kind] | sort' <<< "$CHECK")" '["GitOps","Rollout"]'
+call "$ALICE" GET "/api/v1/environments/$ENV_ID"
+check "staging: environment is DRIFTED" "$(jq -r .status "$BODY")" DRIFTED
+release "$ENV_ID" "$IMAGE:v2" ROLLING
+expect "staging: no releases while DRIFTED" 409
+
+call "$ALICE" POST "/api/v1/environments/$ENV_ID/reconcile" "" "smoke-$ENV_ID-reconcile"
+expect "staging: reconcile requested" 202
+RECONCILE=$(jq -r .workflowId "$BODY")
+RECONCILE_JOB=$(jq -r .provisioningJobId "$BODY")
+check "staging: reconcile always needs approval" "$(jq -r .requiresApproval "$BODY")" true
+check "staging: reconcile plan waits for approval" "$(await_status "$ALICE" "$RECONCILE" AWAITING_APPROVAL 420)" AWAITING_APPROVAL
+call "$ALICE" POST "/api/v1/provisioning-jobs/$RECONCILE_JOB/review" "$REVIEW"
+expect "staging: requester cannot approve their own reconcile" 403
+call "$DAVE" POST "/api/v1/provisioning-jobs/$RECONCILE_JOB/review" "$REVIEW"
+expect "staging: a second maintainer approves" 200
+check "staging: reconcile finished" "$(await_status "$ALICE" "$RECONCILE" SUCCEEDED 600)" SUCCEEDED
+call "$ALICE" GET "/api/v1/environments/$ENV_ID"
+check "staging: environment is READY again" "$(jq -r .status "$BODY")" READY
+check "staging: the hand-added tag is gone" \
+  "$(aws_local ec2 describe-security-groups --group-ids "$SG" --query "length(SecurityGroups[0].Tags[?Key=='owner'])" --output text | tr -d '\r')" 0
+check "staging: Rollout is back on the last DevFlow release" "$(eventually 180 "$IMAGE:v2" staging_image)" "$IMAGE:v2"
+drift_check "$ENV_ID" "smoke-$ENV_ID-drift-after"
+check "staging: no drift after reconcile" "$(jq -r .status <<< "$CHECK")" CLEAN
+call "$ALICE" GET "/api/v1/teams/$TEAM/audit-logs?limit=200"
+check "audit trail recorded drift and reconcile" \
+  "$(jq -c '[.items[] | select(.action | test("^(DRIFT_DETECTED|ENVIRONMENT_RECONCILED)$")) | .action] | unique' "$BODY")" '["DRIFT_DETECTED","ENVIRONMENT_RECONCILED"]'
+
 echo
 if [ "$FAILED" -eq 0 ]; then echo "All smoke checks passed"; else echo "$FAILED smoke check(s) failed"; exit 1; fi

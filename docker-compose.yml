@@ -1,15 +1,92 @@
-# Local DevFlow stack: PostgreSQL, Keycloak, LocalStack (fake AWS), Gitea, control plane and workers; run scripts/cluster-up.sh first; all passwords here are local-only
+# Local DevFlow stack: PostgreSQL, Keycloak, LocalStack (fake AWS), Temporal, Vault, Gitea, control plane and workers; run scripts/cluster-up.sh first; all passwords here are local-only
 services:
   db:
     image: postgres:17-alpine
+    # Vault's admin user creates the API's users and must be able to drop them again
+    command: ["postgres", "-c", "createrole_self_grant=set,inherit"]
     environment:
       POSTGRES_DB: devflow
       POSTGRES_USER: devflow
       POSTGRES_PASSWORD: local-dev-only
+    volumes:
+      - ./docker/postgres/control-plane-roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U devflow -d devflow"]
       interval: 2s
       retries: 30
+
+  # Stands in for RDS, which LocalStack community lacks: one database per environment, users issued by Vault; on the kind network for pods
+  workload-db:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "createrole_self_grant=set,inherit"]
+    environment:
+      POSTGRES_PASSWORD: workload-local-only
+    volumes:
+      - ./docker/postgres/workload-roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+    networks:
+      - default
+      - kind
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 30
+
+  # Single-binary dev server with the Web UI on :8233; workflow history lives in memory, so restarting this container loses it
+  temporal:
+    image: temporalio/temporal:1.11.0
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--ui-ip", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:8233:8233"
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"]
+      interval: 3s
+      retries: 40
+
+  # Server mode with file storage; vault-init unseals it after every start. Also on the kind network for the Secrets Operator
+  vault:
+    image: hashicorp/vault:2.2.3
+    command: ["server"]
+    volumes:
+      - ./docker/vault/vault.hcl:/vault/config/vault.hcl:ro
+      - vault-data:/vault/file
+    ports:
+      - "127.0.0.1:8200:8200"
+    networks:
+      - default
+      - kind
+    healthcheck:
+      # 0 unsealed, 2 sealed: either way the server answers
+      test: ["CMD-SHELL", "vault status -address=http://127.0.0.1:8200 >/dev/null 2>&1; [ $$? -ne 1 ]"]
+      interval: 2s
+      retries: 30
+
+  # One-shot: initialise, unseal and configure Vault; writes AppRole credentials to .vault/approle (gitignored)
+  vault-init:
+    image: hashicorp/vault:2.2.3
+    # Writes the bootstrap volume and the AppRole files, which a fresh volume only lets root do
+    user: root
+    entrypoint: ["sh", "/vault-scripts/init.sh"]
+    depends_on:
+      vault:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      workload-db:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      CONTROL_PLANE_DB: db:5432/devflow
+      WORKLOAD_DB: workload-db:5432/postgres
+      BOOTSTRAP_PASSWORD: vault-bootstrap-local-only
+      APPROLE_DIR: /devflow-vault/approle
+      KUBERNETES_HOST: https://devflow-control-plane:6443
+      KUBERNETES_AUTH_DIR: /kind/vault-auth
+    volumes:
+      - ./infrastructure/vault:/vault-scripts:ro
+      - vault-bootstrap:/vault/bootstrap
+      - ./.vault:/devflow-vault
+      - ./.kind/vault-auth:/kind/vault-auth:ro
+    restart: "no"
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.6
@@ -64,18 +141,26 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      temporal:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
       keycloak:
         condition: service_healthy
       platform-init:
         condition: service_completed_successfully
     environment:
       DEVFLOW_DB_URL: jdbc:postgresql://db:5432/devflow
-      DEVFLOW_DB_USER: devflow
-      DEVFLOW_DB_PASSWORD: local-dev-only
+      # No database password: every user the API logs in as is issued by Vault and rotated
+      DEVFLOW_VAULT_ENABLED: "true"
+      DEVFLOW_VAULT_ADDR: http://vault:8200
+      DEVFLOW_TEMPORAL_TARGET: temporal:7233
       # Tokens carry the public issuer; keys are fetched over the internal network
       DEVFLOW_OIDC_ISSUER: http://localhost:8180/realms/devflow
       DEVFLOW_OIDC_JWKS: http://keycloak:8080/realms/devflow/protocol/openid-connect/certs
       DEVFLOW_AWS_ENDPOINT: http://localstack:4566
+    volumes:
+      - ./.vault/approle/devflow-api:/var/run/devflow/vault:ro
     ports:
       - "127.0.0.1:8090:8080"
     healthcheck:
@@ -90,11 +175,20 @@ services:
     depends_on:
       platform-init:
         condition: service_completed_successfully
+      vault-init:
+        condition: service_completed_successfully
     environment:
       DEVFLOW_AWS_ENDPOINT: http://localstack:4566
       DEVFLOW_UNSUPPORTED_SERVICES: rds,ecr
+      DEVFLOW_VAULT_ENABLED: "true"
+      DEVFLOW_VAULT_ADDR: http://vault:8200
+      DEVFLOW_WORKLOAD_DB_HOST: workload-db
+      # Short leases locally, so rotation can be watched: the operator swaps the users about every two minutes
+      DEVFLOW_DB_CREDENTIALS_TTL: "60"
+      DEVFLOW_DB_CREDENTIALS_MAX_TTL: "120"
     volumes:
       - tf-plugins:/plugin-cache
+      - ./.vault/approle/terraform-worker:/var/run/devflow/vault:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8081/actuator/health/liveness | grep -q UP"]
       interval: 3s
@@ -176,5 +270,7 @@ networks:
 
 volumes:
   tf-plugins:
+  vault-data:
+  vault-bootstrap:
   gitea-data:
   gitea-config:

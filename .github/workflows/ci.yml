@@ -66,11 +66,15 @@ jobs:
           helm template "$chart" "${base[@]}" --set strategy=canary | grep -q 'setWeight: 50'
           helm template "$chart" "${base[@]}" --set strategy=blueGreen | grep -q 'previewService: payment-service-preview'
           if helm template "$chart" "${base[@]}" --set strategy=recreate > /dev/null 2>&1; then echo "unknown strategy was accepted"; exit 1; fi
+          if helm template "$chart" "${base[@]}" | grep -q 'kind: VaultDynamicSecret'; then echo "Vault resources rendered without a role"; exit 1; fi
+          vault=$(helm template "$chart" "${base[@]}" --set database.vaultRole=env-payments-payment-service-staging)
+          grep -q 'path: creds/env-payments-payment-service-staging' <<< "$vault"
+          grep -q 'serviceAccountName: payment-service' <<< "$vault"
 
   terraform:
-    name: Terraform fmt and validate
+    name: Terraform fmt, validate and offline HCP Vault plan tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: hashicorp/setup-terraform@v3
@@ -80,34 +84,39 @@ jobs:
       - run: terraform fmt -check -recursive infrastructure/terraform
       - name: Validate every root module
         run: |
-          for root in bootstrap platform templates/environment; do
+          for root in bootstrap platform templates/environment hcp-vault; do
             (cd "infrastructure/terraform/$root" && terraform init -backend=false -input=false > /dev/null && terraform validate)
           done
+      - name: HCP Vault plan with mocked providers (no HCP account needed)
+        working-directory: infrastructure/terraform/hcp-vault
+        run: terraform test
 
   stack:
-    name: Full stack (Keycloak, LocalStack, Gitea, kind with Argo CD and Argo Rollouts, control plane, both workers)
+    name: Full stack (Keycloak, LocalStack, Gitea, Temporal, Vault, kind with Argo CD, Argo Rollouts and VSO, control plane, both workers)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       - name: Install kind
         run: |
           curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           chmod +x kind && sudo mv kind /usr/local/bin/kind
-      - name: Create the kind cluster with Argo CD and Argo Rollouts
+      - name: Create the kind cluster with Argo CD, Argo Rollouts and the Vault Secrets Operator
         run: bash scripts/cluster-up.sh
       - name: Start the stack
         run: docker compose up -d --build --wait
-      - name: Smoke test with real OIDC tokens, Terraform applies and GitOps releases
+      - name: Smoke test with real OIDC tokens, Terraform applies, GitOps releases, Vault credentials and drift
         run: bash scripts/smoke-test.sh
-      - name: Plan the paid-only services (EKS, RDS, ECR)
+      - name: Plan the paid-only services (EKS, RDS, ECR, RDS Vault connection)
         run: docker compose run --rm --entrypoint sh platform-init /infrastructure/scripts/plan-paid-services.sh
       - name: Logs
         if: always()
         run: |
-          docker compose logs backend terraform-worker deployment-worker platform-init gitops-init
+          docker compose logs backend terraform-worker deployment-worker platform-init gitops-init vault-init temporal
           kubectl --context kind-devflow get applications -n argocd -o wide || true
           kubectl --context kind-devflow get rollouts,pods -A -l app.kubernetes.io/managed-by=devflow || true
+          kubectl --context kind-devflow get vaultauths,vaultdynamicsecrets -A || true
+          kubectl --context kind-devflow logs -n vault-secrets-operator-system deployment/vault-secrets-operator-controller-manager --tail=200 || true
       - name: Clean up
         if: always()
         run: |

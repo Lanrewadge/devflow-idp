@@ -13,6 +13,7 @@ import java.util.regex.Pattern;
 public final class HelmValues {
 
     private static final Pattern PLACEHOLDER = Pattern.compile("\\$?\\$\\{([^}]*)}");
+    private static final Pattern CREDENTIAL = Pattern.compile("\\$\\{resources\\.([^.}]+)\\.(username|password)}");
     private static final Map<String, String> STRATEGIES = Map.of("ROLLING", "rolling", "CANARY", "canary", "BLUE_GREEN", "blueGreen");
 
     private HelmValues() {
@@ -45,9 +46,26 @@ public final class HelmValues {
         values.put("ports", ports);
         values.put("containerPorts", List.copyOf(containerPorts));
 
-        List<Map<String, String>> env = new ArrayList<>();
-        stringMap(workload.get("variables")).forEach((name, value) -> env.add(Map.of("name", name, "value", resolve(value, job, resources))));
+        List<Map<String, Object>> env = new ArrayList<>();
+        boolean credentials = false;
+        for (Map.Entry<String, String> variable : stringMap(workload.get("variables")).entrySet()) {
+            Matcher credential = CREDENTIAL.matcher(variable.getValue());
+            if (credential.matches() && "postgres".equals(resources.get(credential.group(1)))) {
+                env.add(Map.of("name", variable.getKey(), "valueFrom", Map.of("secretKeyRef", Map.of("name", job.project() + "-db", "key", credential.group(2)))));
+                credentials = true;
+            } else {
+                env.add(Map.of("name", variable.getKey(), "value", resolve(variable.getValue(), job, resources)));
+            }
+        }
         values.put("env", env);
+        if (credentials) {
+            // The Vault Secrets Operator writes <app>-db and restarts the Rollout whenever Vault issues a new user
+            Object role = job.outputs() == null ? null : job.outputs().get("vault_auth_role");
+            if (role == null) {
+                throw new DeploymentFailedException("score.yaml asks for database credentials, but this environment has no Vault-issued database user");
+            }
+            values.put("database", Map.of("vaultRole", String.valueOf(role)));
+        }
 
         Map<String, Object> limits = workload.get("limits") instanceof Map<?, ?> l ? map(l)
                 : Map.of("cpuMillicores", job.cpuMillicores(), "memoryMib", job.memoryMib());
@@ -89,7 +107,8 @@ public final class HelmValues {
             return switch (parts[2]) {
                 case "host" -> colon > 0 ? endpoint.substring(0, colon) : endpoint;
                 case "port" -> colon > 0 ? endpoint.substring(colon + 1) : "5432";
-                case "name" -> job.project().replace('-', '_');
+                case "name" -> outputs.get("database_name") != null ? String.valueOf(outputs.get("database_name")) : job.project().replace('-', '_');
+                case "username", "password" -> throw new DeploymentFailedException("${" + reference + "} must be the whole value of a variable, so it can come from a Secret");
                 default -> throw new DeploymentFailedException("postgres resources have no output " + parts[2]);
             };
         }

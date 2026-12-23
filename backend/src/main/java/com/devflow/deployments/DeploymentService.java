@@ -68,7 +68,7 @@ public class DeploymentService {
         this.audit = audit;
     }
 
-    /** Records the release and queues it for the deployment worker in one transaction; the worker changes the cluster only through Git. */
+    /** Records the release and its workflow start in one transaction; the deployment worker changes the cluster only through Git. */
     @Transactional
     public Result request(CurrentUser user, UUID environmentId, String idempotencyKey, DeployRequest request) {
         String image = request.image() == null ? "" : request.image().trim();
@@ -104,6 +104,11 @@ public class DeploymentService {
                 .param("e", environmentId).query(Integer.class).optional().isPresent()) {
             throw ApiException.conflict("Deployment in progress", "The " + env.name() + " environment already has a deployment in progress");
         }
+        // A release during a drift check would be reported as drift
+        if (jdbc.sql("SELECT 1 FROM drift_checks WHERE environment_id = :e AND status = 'RUNNING'")
+                .param("e", environmentId).query(Integer.class).optional().isPresent()) {
+            throw ApiException.conflict("Drift check in progress", "The " + env.name() + " environment is being checked for drift; deploy when the check finishes");
+        }
 
         UUID workflowId = jdbc.sql("""
                         INSERT INTO workflows (type, status, team_id, project_id, environment_id, requested_by, idempotency_key, request_hash)
@@ -120,7 +125,7 @@ public class DeploymentService {
                 .param("e", environmentId).param("w", workflowId).param("v", version).param("image", image)
                 .param("s", strategy).param("by", user.id()).param("workload", workload.id())
                 .query(UUID.class).single();
-        outbox.enqueue(Outbox.DEPLOYMENT_JOBS, environmentId.toString(), Map.of("deploymentId", deploymentId.toString()));
+        outbox.startWorkflow(workflowId);
         audit.record(user.id(), project.teamId(), "DEPLOYMENT_REQUESTED", "deployment", deploymentId,
                 Map.of("project", project.name(), "environment", env.name(), "image", image, "strategy", strategy,
                         "workloadVersion", workload.version(), "workflowId", workflowId.toString()));

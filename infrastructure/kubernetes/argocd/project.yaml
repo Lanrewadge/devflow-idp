@@ -1,4 +1,4 @@
-# Team workloads may only come from the GitOps repository and may only create Services and Rollouts outside system namespaces
+# Team workloads may only come from the GitOps repository and may only create Services, Rollouts and their Vault credential sync outside system namespaces
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
@@ -27,3 +27,9 @@ spec:
       kind: Service
     - group: argoproj.io
       kind: Rollout
+    - group: ""
+      kind: ServiceAccount
+    - group: secrets.hashicorp.com
+      kind: VaultAuth
+    - group: secrets.hashicorp.com
+      kind: VaultDynamicSecret

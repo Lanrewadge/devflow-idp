@@ -17,7 +17,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Plans and applies one job; plans are stored once and applied exactly as reviewed. */
+/** Plans, applies and drift-checks one job; plans are stored once and applied exactly as reviewed. */
 @Component
 public class JobProcessor {
 
@@ -41,6 +41,7 @@ public class JobProcessor {
         switch (job.action()) {
             case "PLAN" -> plan(job, attempt);
             case "APPLY" -> apply(job, attempt);
+            case "DRIFT_CHECK" -> driftCheck(job, attempt);
             default -> throw new IllegalArgumentException("Unknown action " + job.action());
         }
     }
@@ -58,10 +59,11 @@ public class JobProcessor {
         events.publish(WorkerEvent.of(job.jobId(), "PLAN_STARTED", attempt));
         Map<String, Object> variables = variables(job);
         Path root = terraform.prepare(job, variables);
-        try {
-            terraform.run(root, props.planTimeout(), "init", "-no-color", "-input=false", "-backend-config=backend.hcl");
-            terraform.run(root, props.planTimeout(), "plan", "-no-color", "-input=false", "-lock-timeout=60s", "-out=tfplan");
-            TerraformJson.PlanSummary plan = TerraformJson.plan(json, terraform.run(root, props.planTimeout(), "show", "-no-color", "-json", "tfplan"));
+        try (VaultSession vault = VaultSession.open(props.vault(), json)) {
+            Map<String, String> env = vault.environment();
+            terraform.run(root, env, props.planTimeout(), "init", "-no-color", "-input=false", "-backend-config=backend.hcl");
+            terraform.run(root, env, props.planTimeout(), "plan", "-no-color", "-input=false", "-lock-timeout=60s", "-out=tfplan");
+            TerraformJson.PlanSummary plan = TerraformJson.plan(json, terraform.run(root, env, props.planTimeout(), "show", "-no-color", "-json", "tfplan"));
             String text = plan.text() + skippedNote(variables);
             byte[] planFile = Files.readAllBytes(root.resolve("tfplan"));
             s3.putObject(r -> r.bucket(props.stateBucket()).key(job.planKey()).serverSideEncryption("AES256"), RequestBody.fromBytes(planFile));
@@ -93,17 +95,18 @@ public class JobProcessor {
         }
         events.publish(WorkerEvent.of(job.jobId(), "APPLY_STARTED", attempt));
         Path root = terraform.prepare(job, variables(job));
-        try {
+        try (VaultSession vault = VaultSession.open(props.vault(), json)) {
+            Map<String, String> env = vault.environment();
             byte[] planFile = s3.getObjectAsBytes(r -> r.bucket(props.stateBucket()).key(job.planKey())).asByteArray();
             Map<String, Object> summary = json.readValue(read(summaryKey(job)).orElseThrow(), Map.class);
             if (!sha256(planFile).equals(summary.get("sha256"))) {
                 throw new TerraformRunner.TerraformException("Stored plan does not match the reviewed plan checksum; refusing to apply");
             }
             Files.write(root.resolve("tfplan"), planFile);
-            terraform.run(root, props.planTimeout(), "init", "-no-color", "-input=false", "-backend-config=backend.hcl");
-            terraform.run(root, props.applyTimeout(), "apply", "-no-color", "-input=false", "-lock-timeout=60s", "tfplan");
-            List<WorkerEvent.Resource> resources = TerraformJson.stateResources(json, terraform.run(root, props.planTimeout(), "show", "-no-color", "-json"));
-            Map<String, Object> outputs = TerraformJson.outputs(json, terraform.run(root, props.planTimeout(), "output", "-no-color", "-json"));
+            terraform.run(root, env, props.planTimeout(), "init", "-no-color", "-input=false", "-backend-config=backend.hcl");
+            terraform.run(root, env, props.applyTimeout(), "apply", "-no-color", "-input=false", "-lock-timeout=60s", "tfplan");
+            List<WorkerEvent.Resource> resources = TerraformJson.stateResources(json, terraform.run(root, env, props.planTimeout(), "show", "-no-color", "-json"));
+            Map<String, Object> outputs = TerraformJson.outputs(json, terraform.run(root, env, props.planTimeout(), "output", "-no-color", "-json"));
             s3.putObject(r -> r.bucket(props.stateBucket()).key(resultKey(job)).serverSideEncryption("AES256"),
                     RequestBody.fromString(json.writeValueAsString(Map.of("resources", resources, "outputs", outputs))));
             log.info("Applied job {} ({}): {} resources", job.jobId(), job.workspace(), resources.size());
@@ -115,12 +118,33 @@ public class JobProcessor {
         }
     }
 
+    /** A refresh-only plan compares state with the real resources; it never writes state, so it is safe at any time. */
+    void driftCheck(JobMessage job, int attempt) {
+        Path root = terraform.prepare(job, variables(job));
+        try (VaultSession vault = VaultSession.open(props.vault(), json)) {
+            Map<String, String> env = vault.environment();
+            terraform.run(root, env, props.planTimeout(), "init", "-no-color", "-input=false", "-backend-config=backend.hcl");
+            terraform.run(root, env, props.planTimeout(), "plan", "-refresh-only", "-no-color", "-input=false", "-lock-timeout=60s", "-out=drift.tfplan");
+            List<Map<String, Object>> drift = TerraformJson.drift(json, terraform.run(root, env, props.planTimeout(), "show", "-no-color", "-json", "drift.tfplan"));
+            log.info("Drift check {} ({}): {} drifted resources", job.jobId(), job.workspace(), drift.size());
+            events.publish(WorkerEvent.of(job.jobId(), "DRIFT_CHECKED", attempt).withDrift(drift));
+        } finally {
+            terraform.cleanup(job);
+        }
+    }
+
     Map<String, Object> variables(JobMessage job) {
         Map<String, Object> variables = new LinkedHashMap<>(job.variables());
         variables.put("state_bucket", props.stateBucket());
         variables.put("local_endpoint", props.local() ? props.awsEndpoint() : "");
         variables.put("enable_rds", props.supports("rds"));
         variables.put("enable_ecr", props.supports("ecr"));
+        WorkerProperties.Databases databases = props.databases();
+        if (databases != null) {
+            variables.put("workload_db_host", databases.workloadHost() == null ? "" : databases.workloadHost());
+            variables.put("database_credentials_ttl", databases.credentialsTtlSeconds());
+            variables.put("database_credentials_max_ttl", databases.credentialsMaxTtlSeconds());
+        }
         return variables;
     }
 

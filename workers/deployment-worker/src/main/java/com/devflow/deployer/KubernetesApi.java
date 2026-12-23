@@ -33,9 +33,17 @@ public class KubernetesApi {
         this.json = json;
     }
 
-    @SuppressWarnings("unchecked")
     public Optional<Map<String, Object>> rollout(String namespace, String name) {
-        String path = "/apis/argoproj.io/v1alpha1/namespaces/" + namespace + "/rollouts/" + name;
+        return get("/apis/argoproj.io/v1alpha1/namespaces/" + namespace + "/rollouts/" + name);
+    }
+
+    /** An Argo CD Application, for its sync status. */
+    public Optional<Map<String, Object>> application(String namespace, String name) {
+        return get("/apis/argoproj.io/v1alpha1/namespaces/" + namespace + "/applications/" + name);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Optional<Map<String, Object>> get(String path) {
         try {
             // Re-read each call: projected service-account tokens rotate
             String token = Files.readString(props.kubernetesCredentials().resolve("token")).trim();

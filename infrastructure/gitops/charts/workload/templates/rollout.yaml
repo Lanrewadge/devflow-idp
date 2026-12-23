@@ -20,6 +20,9 @@ spec:
         devflow.io/deployment-id: {{ .Values.deploymentId | quote }}
         devflow.io/workload-version: {{ .Values.workloadVersion | quote }}
     spec:
+      {{- if .Values.database.vaultRole }}
+      serviceAccountName: {{ .Values.app }}
+      {{- end }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true

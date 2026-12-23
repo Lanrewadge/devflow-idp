@@ -34,3 +34,13 @@ devflow:
     plan-timeout: 10m
     apply-timeout: 30m
     unsupported-services: ${DEVFLOW_UNSUPPORTED_SERVICES:}
+    vault:
+      enabled: ${DEVFLOW_VAULT_ENABLED:false}
+      address: ${DEVFLOW_VAULT_ADDR:http://127.0.0.1:8200}
+      role-id-file: ${DEVFLOW_VAULT_ROLE_ID_FILE:/var/run/devflow/vault/role-id}
+      secret-id-file: ${DEVFLOW_VAULT_SECRET_ID_FILE:/var/run/devflow/vault/secret-id}
+      database-credentials-path: database/creds/terraform
+    databases:
+      workload-host: ${DEVFLOW_WORKLOAD_DB_HOST:}
+      credentials-ttl-seconds: ${DEVFLOW_DB_CREDENTIALS_TTL:3600}
+      credentials-max-ttl-seconds: ${DEVFLOW_DB_CREDENTIALS_MAX_TTL:86400}

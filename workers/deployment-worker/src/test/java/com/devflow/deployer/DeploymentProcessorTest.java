@@ -80,7 +80,7 @@ class DeploymentProcessorTest {
         DeploymentJob base = HelmValuesTest.job("CANARY", HelmValuesTest.workload(), Map.of("hostname", "h.devflow.internal", "database_endpoint", "db:5432"));
         return new DeploymentJob(base.messageId(), id, base.workflowId(), base.team(), base.project(), base.environment(), base.namespace(),
                 base.application(), image, base.strategy(), base.replicas(), base.cpuMillicores(), base.memoryMib(), base.workloadVersion(),
-                base.workload(), base.outputs());
+                base.workload(), base.outputs(), "DEPLOY", null, null, null);
     }
 
     List<String> types() {
@@ -151,7 +151,7 @@ class DeploymentProcessorTest {
         DeploymentJob noDatabase = new DeploymentJob(base.messageId(), base.deploymentId(), base.workflowId(), base.team(), base.project(),
                 base.environment(), base.namespace(), base.application(), base.image(), base.strategy(), base.replicas(), base.cpuMillicores(),
                 base.memoryMib(), base.workloadVersion(), Map.of("ports", List.of(), "resources", Map.of("db", "postgres"),
-                "variables", Map.of("DB", "${resources.db.host}")), Map.of());
+                "variables", Map.of("DB", "${resources.db.host}")), Map.of(), "DEPLOY", null, null, null);
         assertThatThrownBy(() -> processor.process(noDatabase, 1)).isInstanceOf(DeploymentFailedException.class);
         assertThat(commits()).as("only the seed commit").isEqualTo(1);
     }

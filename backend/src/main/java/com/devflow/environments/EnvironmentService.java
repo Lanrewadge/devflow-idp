@@ -19,9 +19,17 @@ public class EnvironmentService {
     public record Resource(String address, String type, String providerId, String status) {
     }
 
+    public record DriftSummary(UUID id, String status, int terraformFindings, int kubernetesFindings, OffsetDateTime finishedAt) {
+    }
+
+    /** Where the workload's database credentials are issued; the values themselves stay in Vault and the workload's Secret. */
+    public record DatabaseCredentials(String provider, String path, Integer leaseTtlSeconds) {
+    }
+
     public record Environment(UUID id, UUID projectId, String name, String status, String cloud, String region,
                               int cpuMillicores, int memoryMib, Workspace workspace, UUID latestWorkflowId,
-                              List<Resource> resources, String deployedImage, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
+                              List<Resource> resources, String deployedImage, DriftSummary latestDriftCheck,
+                              DatabaseCredentials databaseCredentials, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
     }
 
     private final JdbcClient jdbc;
@@ -48,6 +56,21 @@ public class EnvironmentService {
                 .query((rs, n) -> new Resource(rs.getString("terraform_address"), rs.getString("resource_type"),
                         rs.getString("provider_id"), rs.getString("status")))
                 .list();
+        DriftSummary drift = jdbc.sql("""
+                        SELECT id, status, jsonb_array_length(terraform_findings) AS tf, jsonb_array_length(kubernetes_findings) AS k8s, finished_at
+                        FROM drift_checks WHERE environment_id = :id ORDER BY started_at DESC LIMIT 1
+                        """)
+                .param("id", id)
+                .query((rs, n) -> new DriftSummary(rs.getObject("id", UUID.class), rs.getString("status"), rs.getInt("tf"), rs.getInt("k8s"),
+                        rs.getObject("finished_at", OffsetDateTime.class)))
+                .optional().orElse(null);
+        DatabaseCredentials credentials = jdbc.sql("""
+                        SELECT provider, external_ref, lease_ttl_seconds FROM secrets_metadata
+                        WHERE environment_id = :id AND name = 'DATABASE_CREDENTIALS'
+                        """)
+                .param("id", id)
+                .query((rs, n) -> new DatabaseCredentials(rs.getString("provider"), rs.getString("external_ref"), (Integer) rs.getObject("lease_ttl_seconds")))
+                .optional().orElse(null);
         return jdbc.sql("""
                         SELECT e.*, ws.name AS ws_name, ws.state_backend, ws.state_key, ws.lock_owner IS NOT NULL AS ws_locked,
                                (SELECT w.id FROM workflows w WHERE w.environment_id = e.id ORDER BY w.created_at DESC LIMIT 1) AS latest_workflow,
@@ -61,7 +84,7 @@ public class EnvironmentService {
                         rs.getString("name"), rs.getString("status"), rs.getString("cloud"), rs.getString("region"),
                         rs.getInt("cpu_millicores"), rs.getInt("memory_mib"),
                         new Workspace(rs.getString("ws_name"), rs.getString("state_backend"), rs.getString("state_key"), rs.getBoolean("ws_locked")),
-                        rs.getObject("latest_workflow", UUID.class), resources, rs.getString("deployed_image"),
+                        rs.getObject("latest_workflow", UUID.class), resources, rs.getString("deployed_image"), drift, credentials,
                         rs.getObject("created_at", OffsetDateTime.class), rs.getObject("updated_at", OffsetDateTime.class)))
                 .single();
     }

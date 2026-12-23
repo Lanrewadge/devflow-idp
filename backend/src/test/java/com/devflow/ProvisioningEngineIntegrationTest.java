@@ -151,7 +151,8 @@ class ProvisioningEngineIntegrationTest {
         assertThat((String) JsonPath.read(done, "$.provisioningJob.outputs.hostname")).endsWith("devflow.internal");
         assertThat(jdbc.sql("SELECT count(*) FROM infrastructure_resources r JOIN environments e ON e.id = r.environment_id WHERE e.project_id = CAST(:p AS uuid) AND r.status = 'ACTIVE'")
                 .param("p", r.projectId()).query(Integer.class).single()).isEqualTo(2);
-        assertThat(jdbc.sql("SELECT count(*) FROM processed_events WHERE event_id = CAST(:e AS uuid)").param("e", eventId).query(Integer.class).single()).isEqualTo(1);
+        assertThat(jdbc.sql("SELECT count(*) FROM audit_logs a JOIN environments e ON a.target_id = e.id::text WHERE e.project_id = CAST(:p AS uuid) AND a.action = 'ENVIRONMENT_READY'")
+                .param("p", r.projectId()).query(Integer.class).single()).as("the repeated APPLIED was dropped").isEqualTo(1);
         assertThat(jdbc.sql("SELECT lock_owner FROM terraform_workspaces ws JOIN environments e ON e.id = ws.environment_id WHERE e.project_id = CAST(:p AS uuid)")
                 .param("p", r.projectId()).query(String.class).optional()).isEmpty();
         String env = mvc.perform(get("/api/v1/projects/" + r.projectId()).with(as("alice"))).andReturn().getResponse().getContentAsString();

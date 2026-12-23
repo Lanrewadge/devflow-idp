@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -46,6 +47,40 @@ public final class TerraformJson {
             changes.add(entry);
         }
         return new PlanSummary(add, change, destroy, changes);
+    }
+
+    /** resource_drift of a refresh-only plan; only attribute names are reported, never values, which may be secret. */
+    public static List<Map<String, Object>> drift(JsonMapper json, String planJson) {
+        List<Map<String, Object>> drifted = new ArrayList<>();
+        for (JsonNode rc : json.readTree(planJson).path("resource_drift")) {
+            List<String> actions = new ArrayList<>();
+            rc.path("change").path("actions").forEach(a -> actions.add(a.asString()));
+            if (actions.isEmpty() || actions.equals(List.of("no-op"))) {
+                continue;
+            }
+            JsonNode before = rc.path("change").path("before");
+            JsonNode after = rc.path("change").path("after");
+            TreeSet<String> changed = new TreeSet<>();
+            if (before.isObject() && after.isObject()) {
+                before.propertyNames().forEach(k -> {
+                    if (!before.get(k).equals(after.get(k))) {
+                        changed.add(k);
+                    }
+                });
+                after.propertyNames().forEach(k -> {
+                    if (!before.has(k)) {
+                        changed.add(k);
+                    }
+                });
+            }
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("address", rc.path("address").asString());
+            entry.put("type", rc.path("type").asString());
+            entry.put("actions", actions);
+            entry.put("changedAttributes", List.copyOf(changed));
+            drifted.add(entry);
+        }
+        return drifted;
     }
 
     public static List<WorkerEvent.Resource> stateResources(JsonMapper json, String stateJson) {

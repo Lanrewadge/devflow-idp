@@ -25,7 +25,7 @@ public final class ScoreSpec {
     private static final Pattern VARIABLE = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,127}$");
     private static final Map<String, Set<String>> RESOURCE_OUTPUTS = Map.of(
             "dns", Set.of("host"),
-            "postgres", Set.of("host", "port", "name"));
+            "postgres", Set.of("host", "port", "name", "username", "password"));
     private static final Set<String> TOP_LEVEL = Set.of("apiVersion", "metadata", "containers", "service", "resources");
     private static final Set<String> CONTAINER = Set.of("image", "variables", "resources", "readinessProbe", "livenessProbe");
 

@@ -5,3 +5,4 @@ backend/target/
 .idea/
 *.iml
 .kind/
+.vault/

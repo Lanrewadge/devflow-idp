@@ -21,3 +21,6 @@ canary:
   pauseSeconds: 15
 blueGreen:
   scaleDownDelaySeconds: 30
+# Set when score.yaml uses ${resources.<db>.username|password}; the Vault role is created by the environment's Terraform
+database:
+  vaultRole: ""

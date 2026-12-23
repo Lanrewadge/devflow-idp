@@ -15,7 +15,7 @@ import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.MessageSystemAttributeName;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Pulls one release at a time; the message stays invisible while the Rollout is watched and is deleted once the outcome is reported. */
+/** Pulls one release or drift check at a time; the message stays invisible while the Rollout is watched and is deleted once the outcome is reported. */
 @Component
 @ConditionalOnProperty(name = "devflow.deployer.listener-enabled", havingValue = "true", matchIfMissing = true)
 public class JobListener implements SmartLifecycle {
@@ -25,6 +25,7 @@ public class JobListener implements SmartLifecycle {
 
     private final SqsClient sqs;
     private final DeploymentProcessor processor;
+    private final DriftInspector drift;
     private final EventPublisher events;
     private final DeployerProperties props;
     private final JsonMapper json;
@@ -32,9 +33,11 @@ public class JobListener implements SmartLifecycle {
     private volatile boolean running;
     private Thread thread;
 
-    public JobListener(SqsClient sqs, DeploymentProcessor processor, EventPublisher events, DeployerProperties props, JsonMapper json) {
+    public JobListener(SqsClient sqs, DeploymentProcessor processor, DriftInspector drift, EventPublisher events, DeployerProperties props,
+                       JsonMapper json) {
         this.sqs = sqs;
         this.processor = processor;
+        this.drift = drift;
         this.events = events;
         this.props = props;
         this.json = json;
@@ -80,6 +83,10 @@ public class JobListener implements SmartLifecycle {
     void handle(String url, Message message) {
         int attempt = Integer.parseInt(message.attributes().getOrDefault(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT, "1"));
         DeploymentJob job = json.readValue(message.body(), DeploymentJob.class);
+        if (job.driftCheck()) {
+            checkDrift(url, message, job, attempt);
+            return;
+        }
         // Keeps the message hidden while a slow canary runs, so no other worker picks it up
         ScheduledFuture<?> heartbeat = heartbeats.scheduleAtFixedRate(() -> sqs.changeMessageVisibility(r -> r.queueUrl(url)
                 .receiptHandle(message.receiptHandle()).visibilityTimeout(VISIBILITY_SECONDS)), 60, 60, TimeUnit.SECONDS);
@@ -105,6 +112,26 @@ public class JobListener implements SmartLifecycle {
             }
         } finally {
             heartbeat.cancel(false);
+        }
+    }
+
+    private void checkDrift(String url, Message message, DeploymentJob job, int attempt) {
+        try {
+            var found = drift.inspect(job);
+            log.info("Drift check {} of {}: {} findings", job.checkId(), job.application(), found.size());
+            events.publish(DeploymentEvent.forCheck(job.checkId(), "DRIFT_CHECKED", attempt).withDrift(found));
+            sqs.deleteMessage(r -> r.queueUrl(url).receiptHandle(message.receiptHandle()));
+        } catch (RuntimeException e) {
+            String error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            if (attempt < props.maxAttempts()) {
+                log.warn("Drift check {} attempt {} failed, retrying: {}", job.checkId(), attempt, error);
+                sqs.changeMessageVisibility(r -> r.queueUrl(url).receiptHandle(message.receiptHandle())
+                        .visibilityTimeout((int) props.retryBackoff().toSeconds()));
+            } else {
+                log.error("Drift check {} failed after {} attempts: {}", job.checkId(), attempt, error);
+                events.publish(DeploymentEvent.forCheck(job.checkId(), "FAILED", attempt).withError(error));
+                sqs.deleteMessage(r -> r.queueUrl(url).receiptHandle(message.receiptHandle()));
+            }
         }
     }
 

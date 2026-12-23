@@ -79,6 +79,11 @@ public class TerraformRunner {
     }
 
     public String run(Path dir, Duration timeout, String... args) {
+        return run(dir, Map.of(), timeout, args);
+    }
+
+    /** environment carries credentials, which never go into files in the job directory. */
+    public String run(Path dir, Map<String, String> environment, Duration timeout, String... args) {
         List<String> command = new ArrayList<>();
         command.add(props.terraformBinary());
         command.addAll(List.of(args));
@@ -89,6 +94,7 @@ public class TerraformRunner {
             builder.environment().put("AWS_ACCESS_KEY_ID", "test");
             builder.environment().put("AWS_SECRET_ACCESS_KEY", "test");
         }
+        builder.environment().putAll(environment);
         try {
             Path out = Files.createTempFile(dir, "terraform-", ".out");
             Path err = Files.createTempFile(dir, "terraform-", ".err");

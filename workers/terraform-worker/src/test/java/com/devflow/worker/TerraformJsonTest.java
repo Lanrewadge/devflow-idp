@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -60,12 +61,33 @@ class TerraformJsonTest {
     @Test
     void backendConfigUsesNativeS3LockingAndLocalEndpoint() {
         WorkerProperties local = new WorkerProperties("eu-west-2", "http://localstack:4566", "jobs.fifo", "events.fifo", "devflow-terraform-state",
-                Path.of("/tf"), Path.of("/work"), "terraform", 3, Duration.ofSeconds(10), Duration.ofMinutes(10), Duration.ofMinutes(30), List.of("rds"));
+                Path.of("/tf"), Path.of("/work"), "terraform", 3, Duration.ofSeconds(10), Duration.ofMinutes(10), Duration.ofMinutes(30), List.of("rds"),
+                new WorkerProperties.Vault(false, null, null, null, null), new WorkerProperties.Databases("workload-db", 60, 120));
         String hcl = new TerraformRunner(local, json).backendConfig("devflow/payments/api/staging/terraform.tfstate");
         assertThat(hcl).contains("use_lockfile = true").contains("key          = \"devflow/payments/api/staging/terraform.tfstate\"")
                 .contains("endpoints                   = { s3 = \"http://localstack:4566\" }");
         assertThat(local.supports("rds")).isFalse();
         assertThat(local.supports("ec2")).isTrue();
+    }
+
+    @Test
+    void driftReportsChangedAttributeNamesButNeverValues() {
+        String plan = """
+                {"resource_drift": [
+                  {"address": "module.environment.aws_security_group.app", "type": "aws_security_group",
+                   "change": {"actions": ["update"], "before": {"name": "app", "tags": {}}, "after": {"name": "app", "tags": {"owner": "someone"}}}},
+                  {"address": "module.environment.aws_route53_record.app", "type": "aws_route53_record",
+                   "change": {"actions": ["delete"], "before": {"name": "app"}, "after": null}},
+                  {"address": "module.database_access[0].postgresql_role.owner[0]", "type": "postgresql_role",
+                   "change": {"actions": ["no-op"], "before": {}, "after": {}}}
+                ]}
+                """;
+        List<Map<String, Object>> drift = TerraformJson.drift(json, plan);
+        assertThat(drift).hasSize(2);
+        assertThat(drift.get(0)).containsEntry("changedAttributes", List.of("tags")).containsEntry("actions", List.of("update"));
+        assertThat(drift.get(1)).containsEntry("actions", List.of("delete"));
+        assertThat(drift.toString()).doesNotContain("someone");
+        assertThat(TerraformJson.drift(json, "{}")).isEmpty();
     }
 
     @Test

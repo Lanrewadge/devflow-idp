@@ -31,4 +31,8 @@ EOF
 fi
 terraform init -no-color -reconfigure -backend-config=/tmp/platform-backend.hcl
 terraform apply -no-color -auto-approve -var "region=$REGION" -var "local_endpoint=$LOCAL_ENDPOINT"
+
+# The Terraform worker runs as a non-root user and only reads the shared plugin cache, so fill it with the environment template's providers here
+cd "$TF_ROOT/templates/environment"
+terraform init -no-color -backend=false >/dev/null
 echo "Platform ready"

@@ -1,0 +1,47 @@
+{{- /* Vault-issued database users: the operator logs in as this service account and keeps <app>-db current, restarting the Rollout on rotation */ -}}
+{{- if .Values.database.vaultRole }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.app }}
+  labels:
+    {{- include "workload.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+automountServiceAccountToken: false
+---
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultAuth
+metadata:
+  name: {{ .Values.app }}
+  labels:
+    {{- include "workload.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  method: kubernetes
+  mount: kubernetes
+  kubernetes:
+    role: {{ .Values.database.vaultRole }}
+    serviceAccount: {{ .Values.app }}
+    audiences: ["vault"]
+---
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultDynamicSecret
+metadata:
+  name: {{ .Values.app }}-db
+  labels:
+    {{- include "workload.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  vaultAuthRef: {{ .Values.app }}
+  mount: database
+  path: creds/{{ .Values.database.vaultRole }}
+  destination:
+    name: {{ .Values.app }}-db
+    create: true
+  rolloutRestartTargets:
+    - kind: argo.Rollout
+      name: {{ .Values.app }}
+{{- end }}

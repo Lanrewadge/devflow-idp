@@ -12,7 +12,7 @@ class HelmValuesTest {
 
     static DeploymentJob job(String strategy, Map<String, Object> workload, Map<String, Object> outputs) {
         return new DeploymentJob("m1", "d-1", "w-1", "payments", "payment-service", "staging", "payments-staging",
-                "payments-payment-service-staging", "localhost:5001/payment-service:v2", strategy, 2, 1000, 2048, 3, workload, outputs);
+                "payments-payment-service-staging", "localhost:5001/payment-service:v2", strategy, 2, 1000, 2048, 3, workload, outputs, "DEPLOY", null, null, null);
     }
 
     static Map<String, Object> workload() {
@@ -35,7 +35,7 @@ class HelmValuesTest {
         Map<String, Object> values = HelmValues.render(job("BLUE_GREEN", workload(), Map.of("hostname", "payment-service-staging.payments.devflow.internal")));
         assertThat(values).containsEntry("app", "payment-service").containsEntry("strategy", "blueGreen").containsEntry("replicas", 2)
                 .containsEntry("image", "localhost:5001/payment-service:v2").containsEntry("containerPorts", List.of(8080));
-        assertThat((List<Map<String, String>>) values.get("env")).contains(
+        assertThat((List<Map<String, Object>>) values.get("env")).contains(
                 Map.of("name", "PUBLIC_HOSTNAME", "value", "https://payment-service-staging.payments.devflow.internal/"),
                 Map.of("name", "APP", "value", "payment-service"),
                 Map.of("name", "LITERAL", "value", "${not.resolved}"));
@@ -64,5 +64,25 @@ class HelmValuesTest {
                 .isInstanceOf(DeploymentFailedException.class).hasMessageContaining("database_endpoint");
         Map<String, Object> values = HelmValues.render(job("CANARY", w, Map.of("database_endpoint", "db.internal:5432")));
         assertThat(values.get("env")).isEqualTo(List.of(Map.of("name", "DB_HOST", "value", "db.internal")));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void databaseCredentialsComeFromTheVaultSyncedSecret() {
+        Map<String, Object> w = workload();
+        w.put("variables", Map.of("DB_USER", "${resources.db.username}", "DB_PASSWORD", "${resources.db.password}", "DB_NAME", "${resources.db.name}"));
+        assertThatThrownBy(() -> HelmValues.render(job("ROLLING", w, Map.of("database_endpoint", "workload-db"))))
+                .isInstanceOf(DeploymentFailedException.class).hasMessageContaining("no Vault-issued database user");
+        Map<String, Object> values = HelmValues.render(job("ROLLING", w, Map.of("database_endpoint", "workload-db",
+                "database_name", "payments_payment_service_staging", "vault_auth_role", "env-payments-payment-service-staging")));
+        assertThat((List<Map<String, Object>>) values.get("env")).contains(
+                Map.of("name", "DB_USER", "valueFrom", Map.of("secretKeyRef", Map.of("name", "payment-service-db", "key", "username"))),
+                Map.of("name", "DB_PASSWORD", "valueFrom", Map.of("secretKeyRef", Map.of("name", "payment-service-db", "key", "password"))),
+                Map.of("name", "DB_NAME", "value", "payments_payment_service_staging"));
+        assertThat(values).containsEntry("database", Map.of("vaultRole", "env-payments-payment-service-staging"));
+
+        w.put("variables", Map.of("DB_URL", "postgres://${resources.db.username}@x"));
+        assertThatThrownBy(() -> HelmValues.render(job("ROLLING", w, Map.of("database_endpoint", "workload-db", "vault_auth_role", "r"))))
+                .isInstanceOf(DeploymentFailedException.class).hasMessageContaining("whole value");
     }
 }

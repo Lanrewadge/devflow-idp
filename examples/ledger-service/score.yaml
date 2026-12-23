@@ -1,0 +1,31 @@
+apiVersion: score.dev/v1b1
+metadata:
+  name: ledger-service
+containers:
+  main:
+    image: .
+    variables:
+      DB_HOST: ${resources.db.host}
+      DB_PORT: ${resources.db.port}
+      DB_NAME: ${resources.db.name}
+      DB_USER: ${resources.db.username}
+      DB_PASSWORD: ${resources.db.password}
+    resources:
+      requests:
+        cpu: 25m
+        memory: 16Mi
+      limits:
+        cpu: 100m
+        memory: 32Mi
+    readinessProbe:
+      httpGet:
+        path: /healthz
+        port: 8080
+service:
+  ports:
+    web:
+      port: 80
+      targetPort: 8080
+resources:
+  db:
+    type: postgres

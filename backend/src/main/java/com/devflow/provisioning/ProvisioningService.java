@@ -47,7 +47,7 @@ public class ProvisioningService {
         this.idempotency = idempotency;
     }
 
-    /** Records the request and queues a PLAN message in the same transaction; a Terraform worker picks it up, so this returns at once. */
+    /** Records the request and its workflow start in one transaction; Temporal then drives plan, review and apply, so this returns at once. */
     @Transactional
     public Result requestEnvironment(CurrentUser user, UUID projectId, String idempotencyKey, EnvironmentRequest request) {
         if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.length() > 255) {
@@ -103,7 +103,7 @@ public class ProvisioningService {
                         """)
                 .param("w", workflowId).param("ws", workspaceId).param("approval", production)
                 .query(UUID.class).single();
-        outbox.enqueue(Outbox.PROVISIONING_JOBS, workspace, Map.of("jobId", jobId.toString(), "action", "PLAN"));
+        outbox.startWorkflow(workflowId);
         audit.record(user.id(), project.teamId(), "ENVIRONMENT_REQUESTED", "environment", environmentId,
                 Map.of("project", project.name(), "environment", request.environment(), "cloud", request.cloud(),
                         "region", request.region(), "workflowId", workflowId.toString(), "requiresApproval", production));
