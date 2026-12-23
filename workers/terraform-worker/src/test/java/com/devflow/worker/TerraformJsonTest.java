@@ -103,6 +103,29 @@ class TerraformJsonTest {
     }
 
     @Test
+    void aTagAddedToABaselinedSecurityGroupIsTheOnlyDrift() {
+        String rules = """
+                [{"cidr_blocks": [], "description": "PostgreSQL from the app only", "from_port": 5432, "protocol": "tcp",
+                  "security_groups": ["sg-app"], "self": false, "to_port": 5432}]""";
+        String plan = """
+                {"resource_drift": [
+                  {"address": "module.environment.aws_security_group.app", "type": "aws_security_group",
+                   "change": {"actions": ["update"],
+                              "before": {"id": "sg-app", "ingress": %1$s, "egress": [],
+                                         "tags": {"devflow:environment": "staging"}, "tags_all": {"devflow:environment": "staging"}},
+                              "after": {"id": "sg-app", "ingress": %1$s, "egress": [],
+                                        "tags": {"devflow:environment": "staging", "hand-added": "yes"},
+                                        "tags_all": {"devflow:environment": "staging", "hand-added": "yes"}}}}
+                ]}
+                """.formatted(rules);
+        List<Map<String, Object>> drift = TerraformJson.drift(json, plan);
+        assertThat(drift).hasSize(1);
+        assertThat(drift.get(0)).containsEntry("address", "module.environment.aws_security_group.app")
+                .containsEntry("changedAttributes", List.of("tags", "tags_all"));
+        assertThat(drift.toString()).doesNotContain("hand-added");
+    }
+
+    @Test
     void planChecksumIsStable() {
         assertThat(JobProcessor.sha256("plan".getBytes())).isEqualTo(JobProcessor.sha256("plan".getBytes())).hasSize(64);
     }

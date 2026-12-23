@@ -16,6 +16,11 @@ public record DeploymentEvent(String eventId, String deploymentId, String type, 
         return new DeploymentEvent(UUID.randomUUID().toString(), null, type, attempt, null, null, null, null, null, checkId);
     }
 
+    // FIFO group: the release for deployment events, the check for drift events
+    public String groupId() {
+        return deploymentId != null ? deploymentId : checkId;
+    }
+
     public DeploymentEvent withError(String value) {
         return new DeploymentEvent(eventId, deploymentId, type, attempt, message, value, gitCommit, revertCommit, drift, checkId);
     }

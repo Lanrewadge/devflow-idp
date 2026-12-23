@@ -105,6 +105,8 @@ public class JobProcessor {
             Files.write(root.resolve("tfplan"), planFile);
             terraform.run(root, env, props.planTimeout(), "init", "-no-color", "-input=false", "-backend-config=backend.hcl");
             terraform.run(root, env, props.applyTimeout(), "apply", "-no-color", "-input=false", "-lock-timeout=60s", "tfplan");
+            // Baseline for drift checks: state as the cloud reads it back right after this apply
+            terraform.run(root, env, props.planTimeout(), "apply", "-refresh-only", "-auto-approve", "-no-color", "-input=false", "-lock-timeout=60s");
             List<WorkerEvent.Resource> resources = TerraformJson.stateResources(json, terraform.run(root, env, props.planTimeout(), "show", "-no-color", "-json"));
             Map<String, Object> outputs = TerraformJson.outputs(json, terraform.run(root, env, props.planTimeout(), "output", "-no-color", "-json"));
             s3.putObject(r -> r.bucket(props.stateBucket()).key(resultKey(job)).serverSideEncryption("AES256"),
@@ -118,7 +120,7 @@ public class JobProcessor {
         }
     }
 
-    /** A refresh-only plan compares state with the real resources; it never writes state, so it is safe at any time. */
+    /** A refresh-only plan compares the post-apply baseline with the real resources; it never writes state, so it is safe at any time. */
     void driftCheck(JobMessage job, int attempt) {
         Path root = terraform.prepare(job, variables(job));
         try (VaultSession vault = VaultSession.open(props.vault(), json)) {

@@ -20,10 +20,10 @@ public class EventPublisher {
         this.json = json;
     }
 
-    // Grouped by deployment so the control plane sees each release's events in order
+    // Grouped by release or drift check so the control plane sees each one's events in order
     public void publish(DeploymentEvent event) {
         String url = urls.computeIfAbsent(props.eventsQueue(), name -> sqs.getQueueUrl(r -> r.queueName(name)).queueUrl());
-        sqs.sendMessage(r -> r.queueUrl(url).messageGroupId(event.deploymentId()).messageDeduplicationId(event.eventId())
+        sqs.sendMessage(r -> r.queueUrl(url).messageGroupId(event.groupId()).messageDeduplicationId(event.eventId())
                 .messageBody(json.writeValueAsString(event)));
     }
 }
