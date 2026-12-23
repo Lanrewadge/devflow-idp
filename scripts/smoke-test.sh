@@ -239,12 +239,18 @@ await_api() {
     sleep 3
   done
 }
+refresh_tokens() { # Keycloak access tokens last 5 minutes and the drift section runs longer
+  ALICE=$(token alice alice-local-only)
+  DAVE=$(token dave dave-local-only)
+  ADMIN=$(token admin admin-local-only)
+}
 drift_check() { # environment-id idempotency-key; sets CHECK to the latest check after it finishes
   call "$ALICE" POST "/api/v1/environments/$1/drift-checks" "" "$2"
   expect "drift check requested ($2)" 202
   await_status "$ALICE" "$(jq -r .workflowId "$BODY")" SUCCEEDED 300 >/dev/null
   call "$ALICE" GET "/api/v1/environments/$1/drift-checks?limit=1"
   CHECK=$(jq -c '.[0]' "$BODY")
+  [ "$(jq -r .status <<< "$CHECK")" = DRIFTED ] || [ "$(jq -r .status <<< "$CHECK")" = CLEAN ] || echo "      check: $CHECK"
 }
 
 ALICE=$(token alice alice-local-only)
@@ -306,7 +312,7 @@ check "ledger-service: DB_PASSWORD comes from the synced Secret, not the manifes
 DB_USER=$(secret username)
 check "ledger-service: Vault issued a user through Kubernetes auth" "$([[ $DB_USER == v-kubernet-* ]] && echo yes)" yes
 check "ledger-service: the synced credentials log in and act as the database owner" \
-  "$(docker compose exec -T -e PGPASSWORD="$(secret password)" workload-db psql -h 127.0.0.1 -U "$DB_USER" -d "$LEDGER_DB" -tAc 'CREATE TABLE IF NOT EXISTS entries (id int); SELECT current_user' | tr -d '\r')" "${LEDGER_DB}_owner"
+  "$(docker compose exec -T -e PGPASSWORD="$(secret password)" workload-db psql -h 127.0.0.1 -U "$DB_USER" -d "$LEDGER_DB" -qtAc 'CREATE TABLE IF NOT EXISTS entries (id int); SELECT current_user' | tr -d '\r')" "${LEDGER_DB}_owner"
 check "ledger-service: other environments' users cannot connect" \
   "$(docker compose exec -T -e PGPASSWORD="$(secret password)" workload-db psql -h 127.0.0.1 -U "$DB_USER" -d "${TEAM//-/_}_payment_service_staging" -tAc 'SELECT 1' >/dev/null 2>&1 && echo connected || echo refused)" refused
 rotated() { [ "$(secret username)" != "$DB_USER" ] && echo yes; }
@@ -314,8 +320,10 @@ check "ledger-service: the Secret gets a new user before the lease runs out" "$(
 check "ledger-service: the old user is revoked when its lease ends" \
   "$(eventually 180 0 psql_in workload-db postgres postgres "SELECT count(*) FROM pg_roles WHERE rolname = '$DB_USER'")" 0
 
+refresh_tokens
 drift_check "$ENV_ID" "smoke-$ENV_ID-drift-before"
 check "staging: an untouched environment has no drift" "$(jq -r .status <<< "$CHECK")" CLEAN
+[ "$(jq -r .status <<< "$CHECK")" = CLEAN ] || echo "      findings: $(jq -c '[.terraform[], .kubernetes[]]' <<< "$CHECK")"
 aws_local ec2 create-tags --resources "$SG" --tags Key=owner,Value=changed-by-hand >/dev/null
 VALUES="http://127.0.0.1:3000/api/v1/repos/devflow/gitops/contents/apps/$TEAM/payment-service/staging/values.yaml"
 FILE=$(curl -s -u devflow:gitops-local-only "$VALUES")
@@ -336,17 +344,20 @@ check "staging: environment is DRIFTED" "$(jq -r .status "$BODY")" DRIFTED
 release "$ENV_ID" "$IMAGE:v2" ROLLING
 expect "staging: no releases while DRIFTED" 409
 
+refresh_tokens
 call "$ALICE" POST "/api/v1/environments/$ENV_ID/reconcile" "" "smoke-$ENV_ID-reconcile"
 expect "staging: reconcile requested" 202
 RECONCILE=$(jq -r .workflowId "$BODY")
 RECONCILE_JOB=$(jq -r .provisioningJobId "$BODY")
 check "staging: reconcile always needs approval" "$(jq -r .requiresApproval "$BODY")" true
 check "staging: reconcile plan waits for approval" "$(await_status "$ALICE" "$RECONCILE" AWAITING_APPROVAL 420)" AWAITING_APPROVAL
+refresh_tokens
 call "$ALICE" POST "/api/v1/provisioning-jobs/$RECONCILE_JOB/review" "$REVIEW"
 expect "staging: requester cannot approve their own reconcile" 403
 call "$DAVE" POST "/api/v1/provisioning-jobs/$RECONCILE_JOB/review" "$REVIEW"
 expect "staging: a second maintainer approves" 200
 check "staging: reconcile finished" "$(await_status "$ALICE" "$RECONCILE" SUCCEEDED 600)" SUCCEEDED
+refresh_tokens
 call "$ALICE" GET "/api/v1/environments/$ENV_ID"
 check "staging: environment is READY again" "$(jq -r .status "$BODY")" READY
 check "staging: the hand-added tag is gone" \

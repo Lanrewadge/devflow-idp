@@ -62,16 +62,14 @@ public final class TerraformJson {
             JsonNode after = rc.path("change").path("after");
             TreeSet<String> changed = new TreeSet<>();
             if (before.isObject() && after.isObject()) {
-                before.propertyNames().forEach(k -> {
-                    if (!before.get(k).equals(after.get(k))) {
-                        changed.add(k);
-                    }
-                });
-                after.propertyNames().forEach(k -> {
-                    if (!before.has(k)) {
-                        changed.add(k);
-                    }
-                });
+                TreeSet<String> keys = new TreeSet<>();
+                before.propertyNames().forEach(keys::add);
+                after.propertyNames().forEach(keys::add);
+                keys.stream().filter(k -> !same(before.get(k), after.get(k))).forEach(changed::add);
+                // A provider reading back null as [] or "" is not drift
+                if (changed.isEmpty()) {
+                    continue;
+                }
             }
             Map<String, Object> entry = new LinkedHashMap<>();
             entry.put("address", rc.path("address").asString());
@@ -81,6 +79,46 @@ public final class TerraformJson {
             drifted.add(entry);
         }
         return drifted;
+    }
+
+    /** Equal, treating null, missing, "" and containers of only those as the same empty value. */
+    static boolean same(JsonNode a, JsonNode b) {
+        if (empty(a) || empty(b)) {
+            return empty(a) && empty(b);
+        }
+        if (a.isObject() && b.isObject()) {
+            TreeSet<String> keys = new TreeSet<>();
+            a.propertyNames().forEach(keys::add);
+            b.propertyNames().forEach(keys::add);
+            return keys.stream().allMatch(k -> same(a.get(k), b.get(k)));
+        }
+        if (a.isArray() && b.isArray()) {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            for (int i = 0; i < a.size(); i++) {
+                if (!same(a.get(i), b.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return a.equals(b);
+    }
+
+    private static boolean empty(JsonNode n) {
+        if (n == null || n.isNull() || n.isMissingNode() || (n.isString() && n.asString().isEmpty())) {
+            return true;
+        }
+        if (n.isContainer()) {
+            for (JsonNode child : n) {
+                if (!empty(child)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     public static List<WorkerEvent.Resource> stateResources(JsonMapper json, String stateJson) {

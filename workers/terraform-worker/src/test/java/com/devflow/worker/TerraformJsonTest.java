@@ -91,6 +91,18 @@ class TerraformJsonTest {
     }
 
     @Test
+    void emptyValuesReadBackDifferentlyAreNotDrift() {
+        String plan = """
+                {"resource_drift": [
+                  {"address": "module.database_access[0].vault_policy.app", "type": "vault_policy",
+                   "change": {"actions": ["update"], "before": {"name": "p", "namespace": null, "rules": []},
+                              "after": {"name": "p", "namespace": "", "rules": null, "extra": {"list": []}}}}
+                ]}
+                """;
+        assertThat(TerraformJson.drift(json, plan)).isEmpty();
+    }
+
+    @Test
     void planChecksumIsStable() {
         assertThat(JobProcessor.sha256("plan".getBytes())).isEqualTo(JobProcessor.sha256("plan".getBytes())).hasSize(64);
     }

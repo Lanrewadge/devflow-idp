@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 class DriftInspectorTest {
 
@@ -42,5 +43,17 @@ class DriftInspectorTest {
     void aMissingRolloutAndAnOutOfSyncApplicationAreReported() {
         List<Map<String, Object>> found = DriftInspector.findings(check(), Optional.of(V1), Optional.empty(), Optional.of(application("OutOfSync")));
         assertThat(found).extracting(f -> f.get("kind") + "/" + f.get("field")).containsExactly("Rollout/exists", "Application/sync");
+    }
+
+    @Test
+    void aDriftCheckMessageWithoutSizingFieldsIsRead() {
+        String message = """
+                {"messageId":"c-1:DRIFT_CHECK","kind":"DRIFT_CHECK","checkId":"c-1","workflowId":"w-1","team":"payments",
+                 "project":"payment-service","environment":"staging","namespace":"payments-staging",
+                 "application":"payments-payment-service-staging","expectedImage":"localhost:5001/payment-service:v1","expectedDeploymentId":"d-1"}
+                """;
+        DeploymentJob job = JsonMapper.builder().build().readValue(message, DeploymentJob.class);
+        assertThat(job.driftCheck()).isTrue();
+        assertThat(job.replicas()).isNull();
     }
 }

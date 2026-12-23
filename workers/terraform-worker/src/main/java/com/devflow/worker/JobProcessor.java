@@ -126,7 +126,9 @@ public class JobProcessor {
             terraform.run(root, env, props.planTimeout(), "init", "-no-color", "-input=false", "-backend-config=backend.hcl");
             terraform.run(root, env, props.planTimeout(), "plan", "-refresh-only", "-no-color", "-input=false", "-lock-timeout=60s", "-out=drift.tfplan");
             List<Map<String, Object>> drift = TerraformJson.drift(json, terraform.run(root, env, props.planTimeout(), "show", "-no-color", "-json", "drift.tfplan"));
-            log.info("Drift check {} ({}): {} drifted resources", job.jobId(), job.workspace(), drift.size());
+            // Addresses and attribute names only, never values
+            log.info("Drift check {} ({}): {} drifted resources {}", job.jobId(), job.workspace(), drift.size(),
+                    drift.stream().map(d -> d.get("address") + "" + d.get("changedAttributes")).toList());
             events.publish(WorkerEvent.of(job.jobId(), "DRIFT_CHECKED", attempt).withDrift(drift));
         } finally {
             terraform.cleanup(job);
